@@ -22,9 +22,7 @@ Not mirrored this run (PDF, binary, client-rendered JS app, or fetch error — r
 - `clinical-trials` — [Study Data Structure](https://clinicaltrials.gov/data-api/about-api/study-data-structure) — client-rendered
 - `cms` — [Provider Data API](https://data.cms.gov/provider-data/docs) — HTTP 403
 - `cms` — [Provider Data Catalog](https://data.cms.gov/provider-data/) — HTTP 403
-- `college-scorecard` — [API Documentation](https://collegescorecard.ed.gov/data/api-documentation/) — HTTP 403 — kept previous snapshot
-- `college-scorecard` — [College Scorecard](https://collegescorecard.ed.gov/) — HTTP 403 — kept previous snapshot
-- `college-scorecard` — [Data Dictionary](https://collegescorecard.ed.gov/assets/CollegeScorecardDataDictionary.xlsx) — HTTP 403
+- `college-scorecard` — [Data Dictionary](https://collegescorecard.ed.gov/assets/CollegeScorecardDataDictionary.xlsx) — binary (application/vnd.openxmlformats-officedocument.spreadsheetml.sheet)
 - `congress` — [API Docs](https://api.congress.gov/) — client-rendered
 - `congress` — [Interactive Docs](https://api.congress.gov/#/) — client-rendered
 - `congress` — [Sign Up](https://api.congress.gov/sign-up/) — client-rendered
@@ -66,3 +64,6 @@ Not mirrored this run (PDF, binary, client-rendered JS app, or fetch error — r
 - `space-weather` — [SWPC data services](https://services.swpc.noaa.gov/) — client-rendered
 - `uspto` — [API docs](https://data.uspto.gov/apis/getting-started) — client-rendered
 - `uspto` — [Rate limits](https://data.uspto.gov/apis/api-rate-limits) — client-rendered
+- `world-bank` — [API Docs](https://datahelpdesk.worldbank.org/knowledgebase/articles/889392) — error: ERR_TLS_CERT_ALTNAME_INVALID — kept previous snapshot
+- `world-bank` — [Country Codes](https://datahelpdesk.worldbank.org/knowledgebase/articles/898590) — error: ERR_TLS_CERT_ALTNAME_INVALID — kept previous snapshot
+- `world-bank` — [Indicator List](https://data.worldbank.org/indicator) — HTTP 403 — kept previous snapshot
