@@ -22,7 +22,9 @@ Not mirrored this run (PDF, binary, client-rendered JS app, or fetch error — r
 - `clinical-trials` — [Study Data Structure](https://clinicaltrials.gov/data-api/about-api/study-data-structure) — client-rendered
 - `cms` — [Provider Data API](https://data.cms.gov/provider-data/docs) — HTTP 403
 - `cms` — [Provider Data Catalog](https://data.cms.gov/provider-data/) — HTTP 403
-- `college-scorecard` — [Data Dictionary](https://collegescorecard.ed.gov/assets/CollegeScorecardDataDictionary.xlsx) — binary (application/vnd.openxmlformats-officedocument.spreadsheetml.sheet)
+- `college-scorecard` — [API Documentation](https://collegescorecard.ed.gov/data/api-documentation/) — HTTP 403 — kept previous snapshot
+- `college-scorecard` — [College Scorecard](https://collegescorecard.ed.gov/) — HTTP 403 — kept previous snapshot
+- `college-scorecard` — [Data Dictionary](https://collegescorecard.ed.gov/assets/CollegeScorecardDataDictionary.xlsx) — HTTP 403
 - `congress` — [API Docs](https://api.congress.gov/) — client-rendered
 - `congress` — [Interactive Docs](https://api.congress.gov/#/) — client-rendered
 - `congress` — [Sign Up](https://api.congress.gov/sign-up/) — client-rendered
@@ -43,7 +45,7 @@ Not mirrored this run (PDF, binary, client-rendered JS app, or fetch error — r
 - `gleif` — [LEI search UI](https://search.gleif.org/) — client-rendered
 - `govinfo` — [API Docs (Swagger)](https://api.govinfo.gov/docs/) — client-rendered
 - `grid-disturbances` — [DOE OE-417 form](https://www.oe.netl.doe.gov/OE417_annual_summary.aspx) — error: ENETUNREACH
-- `grid-disturbances` — [ORNL Open Energy Data Portal](https://openenergyhub.ornl.gov/explore/dataset/oe-417-annual-summaries/) — client-rendered — kept previous snapshot
+- `grid-disturbances` — [ORNL Open Energy Data Portal](https://openenergyhub.ornl.gov/explore/dataset/oe-417-annual-summaries/) — error: ECONNRESET — kept previous snapshot
 - `gsa-calc` — [CALC+ app](https://buy.gsa.gov/pricing/) — client-rendered
 - `hud` — [API Registration](https://www.huduser.gov/hudapi/public/register) — client-rendered
 - `naep` — [NAEP Data Explorer](https://www.nationsreportcard.gov/ndecore/landing) — client-rendered
@@ -64,6 +66,3 @@ Not mirrored this run (PDF, binary, client-rendered JS app, or fetch error — r
 - `space-weather` — [SWPC data services](https://services.swpc.noaa.gov/) — client-rendered
 - `uspto` — [API docs](https://data.uspto.gov/apis/getting-started) — client-rendered
 - `uspto` — [Rate limits](https://data.uspto.gov/apis/api-rate-limits) — client-rendered
-- `world-bank` — [API Docs](https://datahelpdesk.worldbank.org/knowledgebase/articles/889392) — error: ERR_TLS_CERT_ALTNAME_INVALID — kept previous snapshot
-- `world-bank` — [Country Codes](https://datahelpdesk.worldbank.org/knowledgebase/articles/898590) — error: ERR_TLS_CERT_ALTNAME_INVALID — kept previous snapshot
-- `world-bank` — [Indicator List](https://data.worldbank.org/indicator) — HTTP 403 — kept previous snapshot

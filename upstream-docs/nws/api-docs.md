@@ -115,9 +115,9 @@ Multiple locations were found. Please select one of the following:
 
 Location Help
 
-# Storms Continue to Impact Parts of the U.S. After Thanksgiving
+# Two Pacific Storms Impacting the Western U.S. Early This Week
 
-A large storm will shift across the eastern Great Lakes and interior New England today and tonight with widespread gusty winds, rain, and coastal flooding. A series of Pacific storms will continue to impact the West Coast with periods of widespread rain, mountain snow, gusty to high winds, coastal flooding, and high surf into next week.
+A Pacific storm will continue gusty to high winds, isolated low elevation heavy to excessive rainfall, and mountain snow over the Pacific Northwest and northern California through tonight. Another storm will move across southern California into Nevada Tuesday into Wednesday with gusty winds and widespread heavy to excessive rainfall potentially leading to some flash and urban flooding impacts.
 Read More >
 
 Customize Your Weather.gov
