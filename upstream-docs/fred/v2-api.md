@@ -29,11 +29,11 @@ As of October 2026
 
 As of October 2026
 
-3.88%
+3.89%
 
 ### Daily Federal Funds Rate
 
-As of November 26, 2026
+As of November 30, 2026
 
 From Our President & CEO
 

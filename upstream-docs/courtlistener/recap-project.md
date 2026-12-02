@@ -6,6 +6,8 @@ Source: https://free.law/recap/
 
 - RECAP Suite — Turning PACER Around Since 2009 | Free Law Project | Making the legal ecosystem more equitable and competitive.
 
+- ❤️ Free the law ❤️Help keep millions of court records free. Double your impact: Every gift is matched through December 31.Donate Now
+
 Open menu
 Donate Install RECAP
 

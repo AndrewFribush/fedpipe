@@ -115,9 +115,9 @@ Multiple locations were found. Please select one of the following:
 
 Location Help
 
-# Two Pacific Storms Impacting the Western U.S. Early This Week
+# High Risk for Life-Threatening and Damaging Flooding in Southern California
 
-A Pacific storm will continue gusty to high winds, isolated low elevation heavy to excessive rainfall, and mountain snow over the Pacific Northwest and northern California through tonight. Another storm will move across southern California into Nevada Tuesday into Wednesday with gusty winds and widespread heavy to excessive rainfall potentially leading to some flash and urban flooding impacts.
+Heavy to excessive rain and a few strong thunderstorms may produce considerable to locally catastrophic and life-threatening flooding across southern California, southwest Nevada, and western Arizona today and tonight. Damaging debris flows are likely in recent wildfire burn scars with numerous rockslides and mudslides possible in mountains and canyon roadways.
 Read More >
 
 Customize Your Weather.gov

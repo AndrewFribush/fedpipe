@@ -196,7 +196,7 @@ Census Microdata API
 
 Census Microdata API
 
-November 19, 2026
+December 01, 2026
 
 The U.S. Census Bureau’s microdata is now available as a Census Bureau API.
 

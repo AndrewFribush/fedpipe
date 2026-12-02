@@ -6,6 +6,59 @@ Source: https://projects.propublica.org/nonprofits/api
 
 Nonprofit Explorer: API v2 - ProPublica
 
+Search ProPublica
+ProPublica is a nonprofit, investigative newsroom that exposes
+corruption. We report in all 50 states and partner with local newsrooms. Our work spurs real-world impact and has received numerous awards, including nine Pulitzer Prizes.
+
+### Topics We Cover
+
+See All
+
+- Abortion
+- Civil Rights
+- Courts
+- Criminal Justice
+- Debt
+- Democracy
+- Education
+- Environment
+- Health Care
+- Health Insurance
+- Immigration
+- Labor
+- Mental Health
+- Military
+- Police
+- Politics
+- Pregnancy
+- Prison
+- Racial Justice
+- Regulation
+- Sex and Gender
+- Technology
+
+### Our Biggest Series
+
+See All
+
+#### Life of the Mother
+
+How Abortion Bans Lead to Preventable Deaths
+
+#### The New Immigration
+
+How Recent Arrivals at the Border Have Changed the Country and Its Attitudes
+
+#### Friends of the Court
+
+SCOTUS Justices' Beneficial Relationships With Billionaire Donors
+
+Show search box
+
+Select the type of search NonprofitsPeopleFiling Text
+Search for a nonprofit
+Search
+
 # Nonprofit Explorer API
 
 ProPublica provides an application programming interface (API) to the search engine and database that powers Nonprofit Explorer.

@@ -22638,7 +22638,7 @@ Source: https://api.open.fec.gov/swagger/
           },
           {
             "collectionFormat": "multi",
-            "description": "\nPrimary Subject Description:\n    - 1 - Allocation\n    - 2 - Committees\n    - 3 - Contributions\n    - 4 - Disclaimer\n    - 5 - Disbursements\n    - 6 - Electioneering\n    - 7 - Expenditures\n    - 8 - Express Advocacy\n    - 9 - Foreign Nationals\n    - 10 - Fraudulent misrepresentation\n    - 11 - Issue Advocacy\n    - 12 - Knowing and Willful\n    - 13 - Loans\n    - 14 - Non-federal\n    - 15 - Other\n    - 16 - Personal use\n    - 17 - Presidential\n    - 18 - Reporting\n    - 19 - Soft Money\n    - 20 - Solicitation\n",
+            "description": "\nPrimary Subject Description:\n    - 1 - Allocation\n    - 2 - Committees\n    - 3 - Contributions\n    - 4 - Disclaimer\n    - 5 - Disbursements\n    - 6 - Electioneering\n    - 7 - Expenditures\n    - 8 - Express Advocacy\n    - 9 - Foreign Nationals\n    - 10 - Fraudulent misrepresentation\n    - 11 - Issue Advocacy\n    - 12 - Knowing and Willful\n    - 13 - Loans\n    - 14 - Non-federal\n    - 15 - Other\n    - 16 - Personal use\n    - 17 - Presidential\n    - 18 - Reporting\n    - 19 - Soft Money\n    - 20 - Solicitation\n    - 21 - Independent Expenditures\n",
             "in": "query",
             "items": {
               "enum": [
@@ -22662,7 +22662,8 @@ Source: https://api.open.fec.gov/swagger/
                 "17",
                 "18",
                 "19",
-                "20"
+                "20",
+                "21"
               ],
               "type": "string"
             },

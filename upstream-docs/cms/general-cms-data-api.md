@@ -78,6 +78,8 @@ GET/dataset/{uuid}/data-viewer
 
 GET/dataset/{uuid}/data-viewer/stats
 
+GET/methodology/{node_uuid}/markdown
+
 #### Schemas
 
 PrimaryDataFileCsvPlainResponse
@@ -127,4 +129,4 @@ InsureKidsNow.gov
 Healthcare.gov
 HHS.gov
 
-v1.193.1
+v1.194.0

@@ -23,8 +23,8 @@ File size
 File link
 
 avall.zip
-11/1/2026 6:50:07 AM
-97140358
+12/1/2026 6:55:28 AM
+97442775
 
 avall.zip
 
@@ -77,8 +77,8 @@ up01AUG.zip
 up01AUG.zip
 
 up01DEC.zip
-12/1/2025 3:00:09 AM
-442509
+12/1/2026 3:00:07 AM
+427523
 
 up01DEC.zip
 
