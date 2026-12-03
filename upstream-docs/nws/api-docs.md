@@ -115,9 +115,9 @@ Multiple locations were found. Please select one of the following:
 
 Location Help
 
-# High Risk for Life-Threatening and Damaging Flooding in Southern California
+# Wintry Mix in the Central Rockies; Severe Thunderstorm and Heavy Rain in the Southern Plains into the Deep South
 
-Heavy to excessive rain and a few strong thunderstorms may produce considerable to locally catastrophic and life-threatening flooding across southern California, southwest Nevada, and western Arizona today and tonight. Damaging debris flows are likely in recent wildfire burn scars with numerous rockslides and mudslides possible in mountains and canyon roadways.
+A strong cold front will move south across the Plains overnight that may lead to travel impacts in the Central Rockies due to snow and blowing snow as gusty north winds develop. Strong to locally severe thunderstorms and heavy rain are possible across parts of eastern Texas into the lower Mississippi Valley late Thursday afternoon into the night.
 Read More >
 
 Customize Your Weather.gov

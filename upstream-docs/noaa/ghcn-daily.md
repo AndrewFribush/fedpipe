@@ -17,7 +17,7 @@ The site is secure.
 The https:// ensures that you are connecting to the official website and that any information you provide is encrypted and transmitted securely.
 
 Please Note: NCEI is currently moving its data and applications to the cloud. This upgrade may result in temporary data access delays. Check the NCEI Alerts page for impacted products and datasets.
-Current Impact: Many access portals, interactive maps, and data folders are currently unavailable due to the migration. Expect delayed data archival and slower update cycles for many products.
+Current Impact: Many access portals, interactive maps, and data folders are currently unavailable due to the migration. Expect delayed data archival, slower update cycles for many products, and delayed order processing.
 
 # Global Historical Climatology Network daily (GHCNd)
 
