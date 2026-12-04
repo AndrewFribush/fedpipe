@@ -48,9 +48,9 @@ INFORMATION
 
 Wireless Emergency Alerts
 
-Weather-Ready Nation
-
 Brochures
+
+Weather-Ready Nation
 
 Cooperative Observers
 
@@ -115,9 +115,9 @@ Multiple locations were found. Please select one of the following:
 
 Location Help
 
-# Wintry Mix in the Central Rockies; Severe Thunderstorm and Heavy Rain in the Southern Plains into the Deep South
+# Heavy Mountain Snow in the West; Severe Thunderstorms and Heavy Rainfall in the Southeast and Tennessee Valley
 
-A strong cold front will move south across the Plains overnight that may lead to travel impacts in the Central Rockies due to snow and blowing snow as gusty north winds develop. Strong to locally severe thunderstorms and heavy rain are possible across parts of eastern Texas into the lower Mississippi Valley late Thursday afternoon into the night.
+A significant winter storm will bring widespread mountain snow throughout the Intermountain West and into the Rockies through the weekend. Strong to locally severe thunderstorms and heavy rain are possible today across parts of the Southeast and Tennessee Valley.
 Read More >
 
 Customize Your Weather.gov

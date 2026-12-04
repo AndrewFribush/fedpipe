@@ -17,11 +17,11 @@ A look at debt, shareholder payouts, operating income and cash flow reveals diff
 Explore Federal Reserve
 Economic Data
 
-4.1%
+4.0%
 
 ### Unemployment
 
-As of October 2026
+As of November 2026
 
 3.84%
 
@@ -33,7 +33,7 @@ As of October 2026
 
 ### Daily Federal Funds Rate
 
-As of December 1, 2026
+As of December 2, 2026
 
 From Our President & CEO
 

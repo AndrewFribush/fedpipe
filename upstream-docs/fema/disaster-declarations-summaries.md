@@ -60,7 +60,7 @@ Disaster Declarations Summaries - v2
 
 Version: 2
 
-Last Data Refresh: 12-02-2026
+Last Data Refresh: 12-04-2026
 
 Key
 Value
@@ -113,7 +113,7 @@ csv
 
 Link to csv
 
-70653
+70699
 
 small (10MB - 50MB)
 
@@ -121,7 +121,7 @@ json
 
 Link to json
 
-70653
+70699
 
 small (10MB - 50MB)
 
@@ -129,7 +129,7 @@ jsona
 
 Link to jsona
 
-70653
+70699
 
 small (10MB - 50MB)
 
@@ -137,7 +137,7 @@ jsonl
 
 Link to jsonl
 
-70653
+70699
 
 small (10MB - 50MB)
 
@@ -145,7 +145,7 @@ parquet
 
 Link to parquet
 
-70653
+70699
 
 tiny (< 10MB)
 
@@ -397,6 +397,6 @@ https://www.fema.gov/api/open/v1/OpenFemaDataSets?$filter=name%20eq%20%27Disaste
 
 https://www.fema.gov/api/open/v1/OpenFemaDataSetFields?$filter=openFemaDataSet%20eq%20%27DisasterDeclarationsSummaries%27%20and%20datasetVersion%20eq%202
 
-Last updated December 2, 2026
+Last updated December 4, 2026
 
 Return to top

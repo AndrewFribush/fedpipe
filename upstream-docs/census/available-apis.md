@@ -116,13 +116,13 @@ Annual Business Survey (ABS)
 
 Annual Business Survey (ABS) APIs
 
-November 20, 2025
+December 03, 2026
 
 The Census Bureau’s Application Programming Interface (API) allows users to create custom queries. Users can embed these statistics into web or mobile apps.
 
 Nonemployer Statistics by Demographics (NES-D) APIs
 
-November 20, 2025
+December 03, 2026
 
 The Census Bureau’s Application Programming Interface (API) allows users to create custom queries. Users can embed these statistics into web or mobile apps.
 

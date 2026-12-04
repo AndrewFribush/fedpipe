@@ -8586,7 +8586,11 @@ Source: https://www.federalregister.gov/api/v1/documentation.json
             "nonmetal",
             "surface-mines",
             "metal-nonmetal-mines",
-            "telecommunications-television"
+            "telecommunications-television",
+            "detention-centers",
+            "sexual-assault",
+            "sexual-victimization",
+            "administrative-detention"
           ],
           "type": "string"
         },
