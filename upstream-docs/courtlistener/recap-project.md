@@ -24,6 +24,13 @@ Add to Firefox
 
 Install RECAP
 
+Michael LissnerExecutive Director Free Law Project
+
+## Please read: We really need your help.
+
+Please contribute to our December fundraiser so Free Law Project can build and maintain RECAP, CourtListener, and our other tools for a more accessible legal system.
+Donate Now
+
 ## If you use PACER, install RECAP.
 
 Once the RECAP extension is installed, your PACER purchases will be automatically added to the RECAP Archive. Anything somebody else has added to the archive will be available to you for free — right in PACER itself.
@@ -111,6 +118,7 @@ We also have an API and bulk data available for developers. For details, get in 
 ##### About
 
 Overview
+Justice Initiatives
 Team
 Presentations & Press
 Non-Profit Documents
