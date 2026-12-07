@@ -39,22 +39,6 @@ Quick Stats
 
 Status:
 
-Keyword Search Hints
-
-### Keyword Search Hints: Close(X)
-
-The keyword search feature allows you to search using any word. For any keyword that you enter, all matching items will be returned (i.e. a search for "Corn" will yield results for Corn, Sweet Corn, and Popcorn). Once you have initiated a search by keyword, you can then proceed to limit by any other available Selections.
-
-If you enter two or more keywords, the results will include entries for all entered keywords. Example: a search for "apple orange" will yield results for any items containing the word orange OR the word apple.
-
-The keyword search is not case sensitive.
-
-Search is currently only enabled for commodities.
-
-Search
-
-Clear
-
 Navigation History:
 
 Select Commodity (one or more)

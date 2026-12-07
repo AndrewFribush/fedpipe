@@ -59,7 +59,7 @@ Afghanistan-Related Sanctions
 Feb 25, 2022
 
 Balkans-Related Sanctions
-Nov 20, 2025
+Dec 07, 2026
 
 Belarus Sanctions
 Oct 21, 2026
@@ -74,10 +74,10 @@ Chinese Military Companies Sanctions
 Jun 01, 2022
 
 Counter Narcotics Trafficking Sanctions
-Nov 19, 2026
+Dec 07, 2026
 
 Counter Terrorism Sanctions
-Nov 18, 2026
+Dec 07, 2026
 
 Countering America's Adversaries Through Sanctions Act-Related Sanctions
 Feb 24, 2026
@@ -107,7 +107,7 @@ International Criminal Court-Related Sanctions
 Oct 09, 2026
 
 Iran Sanctions
-Dec 02, 2026
+Dec 07, 2026
 
 Iraq-Related Sanctions
 Oct 05, 2026
@@ -125,10 +125,10 @@ Mali-Related Sanctions
 May 28, 2026
 
 Nicaragua-related Sanctions
-Apr 16, 2026
+Dec 07, 2026
 
 Non-Proliferation Sanctions
-Oct 05, 2026
+Dec 07, 2026
 
 North Korea Sanctions
 Oct 28, 2026
@@ -143,13 +143,13 @@ Russian Harmful Foreign Activities Sanctions
 Nov 19, 2026
 
 Somalia Sanctions
-May 24, 2023
+Dec 07, 2026
 
 South Sudan-Related Sanctions
 Dec 08, 2023
 
 Sudan and Darfur Sanctions
-Jun 26, 2026
+Dec 07, 2026
 
 Transnational Criminal Organizations
 Nov 05, 2026

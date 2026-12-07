@@ -115,9 +115,9 @@ Multiple locations were found. Please select one of the following:
 
 Location Help
 
-# Heavy Mountain Snow in the West; Severe Thunderstorms and Heavy Rainfall in the Southeast and Tennessee Valley
+# Storm System Moving Through the Eastern U.S. Today
 
-A significant winter storm will bring widespread mountain snow throughout the Intermountain West and into the Rockies through the weekend. Strong to locally severe thunderstorms and heavy rain are possible today across parts of the Southeast and Tennessee Valley.
+A storm moving through eastern Canada will bring gusty winds, rain showers, and trailing higher elevation snow across the northeast U.S. today. Further south, showers and thunderstorms are expected along a cold front. Isolated severe thunderstorms producing damaging wind gusts may occur from southern Georgia into the far eastern Carolinas.
 Read More >
 
 Customize Your Weather.gov
