@@ -33,7 +33,7 @@ As of October 2026
 
 ### Daily Federal Funds Rate
 
-As of December 3, 2026
+As of December 4, 2026
 
 From Our President & CEO
 

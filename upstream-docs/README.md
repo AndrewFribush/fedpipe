@@ -66,4 +66,3 @@ Not mirrored this run (PDF, binary, client-rendered JS app, or fetch error — r
 - `space-weather` — [SWPC data services](https://services.swpc.noaa.gov/) — client-rendered
 - `uspto` — [API docs](https://data.uspto.gov/apis/getting-started) — client-rendered
 - `uspto` — [Rate limits](https://data.uspto.gov/apis/api-rate-limits) — client-rendered
-- `world-bank` — [Country Codes](https://datahelpdesk.worldbank.org/knowledgebase/articles/898590) — error: UND_ERR_CONNECT_TIMEOUT — kept previous snapshot

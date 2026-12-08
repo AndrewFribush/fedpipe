@@ -74,10 +74,10 @@ Chinese Military Companies Sanctions
 Jun 01, 2022
 
 Counter Narcotics Trafficking Sanctions
-Dec 07, 2026
+Dec 08, 2026
 
 Counter Terrorism Sanctions
-Dec 07, 2026
+Dec 08, 2026
 
 Countering America's Adversaries Through Sanctions Act-Related Sanctions
 Feb 24, 2026
@@ -107,7 +107,7 @@ International Criminal Court-Related Sanctions
 Oct 09, 2026
 
 Iran Sanctions
-Dec 07, 2026
+Dec 08, 2026
 
 Iraq-Related Sanctions
 Oct 05, 2026
@@ -140,7 +140,7 @@ Rough Diamond Trade Controls
 Jun 18, 2018
 
 Russian Harmful Foreign Activities Sanctions
-Nov 19, 2026
+Dec 08, 2026
 
 Somalia Sanctions
 Dec 07, 2026

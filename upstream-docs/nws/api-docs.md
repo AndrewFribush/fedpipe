@@ -115,9 +115,9 @@ Multiple locations were found. Please select one of the following:
 
 Location Help
 
-# Storm System Moving Through the Eastern U.S. Today
+# Fronts Impacting Pacific Northwest; Late Week Eastern U.S. Storm
 
-A storm moving through eastern Canada will bring gusty winds, rain showers, and trailing higher elevation snow across the northeast U.S. today. Further south, showers and thunderstorms are expected along a cold front. Isolated severe thunderstorms producing damaging wind gusts may occur from southern Georgia into the far eastern Carolinas.
+Several Pacific fronts will continue periods of gusty winds, low elevation rain, and mountain snowfall over the Pacific Northwest into next week. Showers and thunderstorms are expected across the south and southeast U.S. on Wednesday. A coastal storm will form and move up the Eastern Seaboard Thursday through Friday with gusty winds, coastal rain, and inland snow in higher terrain.
 Read More >
 
 Customize Your Weather.gov

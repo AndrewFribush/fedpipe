@@ -152,6 +152,7 @@ Source: https://www.federalregister.gov/api/v1/documentation.json
             "farm-service-agency",
             "federal-accounting-standards-advisory-board",
             "federal-acquisition-regulation-system",
+            "federal-acquisition-security-council",
             "federal-aviation-administration",
             "federal-bureau-of-investigation",
             "federal-communications-commission",
@@ -8590,7 +8591,10 @@ Source: https://www.federalregister.gov/api/v1/documentation.json
             "detention-centers",
             "sexual-assault",
             "sexual-victimization",
-            "administrative-detention"
+            "administrative-detention",
+            "formula-grant-programs-education",
+            "military-child-education",
+            "supply-chain-risk"
           ],
           "type": "string"
         },
