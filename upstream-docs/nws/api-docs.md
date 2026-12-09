@@ -115,9 +115,9 @@ Multiple locations were found. Please select one of the following:
 
 Location Help
 
-# Fronts Impacting Pacific Northwest; Late Week Eastern U.S. Storm
+# Fronts Impacting the Pacific Northwest; Late Week Eastern U.S. Storm
 
-Several Pacific fronts will continue periods of gusty winds, low elevation rain, and mountain snowfall over the Pacific Northwest into next week. Showers and thunderstorms are expected across the south and southeast U.S. on Wednesday. A coastal storm will form and move up the Eastern Seaboard Thursday through Friday with gusty winds, coastal rain, and inland snow in higher terrain.
+Several Pacific fronts will continue periods of gusty winds, low elevation rain, and mountain snowfall over the Pacific Northwest into next week. Showers and thunderstorms are expected across the south and southeast U.S. today. A storm will form and move north off the Eastern Seaboard Thursday through Friday with gusty winds, coastal rain, and inland snow in higher terrain.
 Read More >
 
 Customize Your Weather.gov

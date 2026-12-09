@@ -349,11 +349,11 @@ Renewables
 
 ### What's New?
 
+- Short-Term Energy Outlook
+- Dec 08, 2026
 - Petroleum Marketing Monthly
 - Dec 01, 2026
 - West Coast Transportation Fuels Markets
-- Nov 30, 2026
-- Natural Gas Annual
 - Nov 30, 2026
 
 ###
