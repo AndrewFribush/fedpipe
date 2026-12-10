@@ -8,8 +8,8 @@ Assessment Schedule - About | NAEP
 
 Skip to main content
 
-Now Available: Preliminary findings of the 2024 State Mapping study
-See Findings
+Now Available: Results from the 2024 State Proficiency Standards Mapping Study.
+Explore Findings
 
 &times;
 

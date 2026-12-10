@@ -196,6 +196,7 @@ Search Colleges Search Fields of Study
 - Compare
 Compare Colleges Compare Fields of Study
 - Resources
+Educator and Advisor Resources GI Bill Benefits and Outcomes
 - About the Data
 Download the Data Data Documentation API Documentation Change Log Glossary
 

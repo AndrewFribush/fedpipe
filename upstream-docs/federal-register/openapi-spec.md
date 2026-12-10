@@ -8594,7 +8594,8 @@ Source: https://www.federalregister.gov/api/v1/documentation.json
             "administrative-detention",
             "formula-grant-programs-education",
             "military-child-education",
-            "supply-chain-risk"
+            "supply-chain-risk",
+            "truth-lending"
           ],
           "type": "string"
         },

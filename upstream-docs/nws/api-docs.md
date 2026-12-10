@@ -48,9 +48,9 @@ INFORMATION
 
 Wireless Emergency Alerts
 
-Weather-Ready Nation
-
 Brochures
+
+Weather-Ready Nation
 
 Cooperative Observers
 
@@ -115,9 +115,10 @@ Multiple locations were found. Please select one of the following:
 
 Location Help
 
-# Fronts Impacting the Pacific Northwest; Late Week Eastern U.S. Storm
+# Pacific Storms Impacting the Northwest; Rain Showers and Mountain Snow in the East
 
-Several Pacific fronts will continue periods of gusty winds, low elevation rain, and mountain snowfall over the Pacific Northwest into next week. Showers and thunderstorms are expected across the south and southeast U.S. today. A storm will form and move north off the Eastern Seaboard Thursday through Friday with gusty winds, coastal rain, and inland snow in higher terrain.
+A series of Pacific fronts will persist into next week, bringing gusty winds, low-elevation rain, and mountain snow to the Pacific Northwest and extending into the Rockies. Meanwhile, a cold front crossing the Ohio Valley will produce scattered showers across the region and parts of the East Coast, along with mountain snow in the Appalachians through Friday.
+
 Read More >
 
 Customize Your Weather.gov

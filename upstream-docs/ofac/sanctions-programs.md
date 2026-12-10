@@ -77,7 +77,7 @@ Counter Narcotics Trafficking Sanctions
 Dec 09, 2026
 
 Counter Terrorism Sanctions
-Dec 09, 2026
+Dec 10, 2026
 
 Countering America's Adversaries Through Sanctions Act-Related Sanctions
 Feb 24, 2026
@@ -158,7 +158,7 @@ Ukraine-/Russia-related Sanctions
 Oct 09, 2026
 
 Venezuela-Related Sanctions
-Nov 04, 2026
+Dec 10, 2026
 
 Yemen-related Sanctions
 Nov 18, 2021

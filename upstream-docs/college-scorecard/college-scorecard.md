@@ -14041,7 +14041,9 @@ To receive financial aid, you must complete the Free Application for Federal Stu
 
 Start Your FAFSA® Application
 
-Veterans are eligible for higher education funding through the G.I. Bill benefits. Use the GI Bill ® comparison tool to learn about education programs and compare benefits by school.
+### Resources for Veterans
+
+View the GI Bill Benefits and Outcomes page for more information on academic and financial outcomes of veterans. Use the GI Bill ® comparison tool to learn about education programs and compare benefits by school.
 
 ### Alternate Pathways and Resources
 
@@ -14058,7 +14060,9 @@ To receive financial aid, you must complete the Free Application for Federal Stu
 
 Start Your FAFSA® Application
 
-Veterans are eligible for higher education funding through the G.I. Bill benefits. Use the GI Bill ® comparison tool to learn about education programs and compare benefits by school.
+### Resources for Veterans
+
+View the GI Bill Benefits and Outcomes page for more information on academic and financial outcomes of veterans. Use the GI Bill ® comparison tool to learn about education programs and compare benefits by school.
 
 - Home
 - Search
@@ -14066,6 +14070,7 @@ Search Colleges Search Fields of Study
 - Compare
 Compare Colleges Compare Fields of Study
 - Resources
+Educator and Advisor Resources GI Bill Benefits and Outcomes
 - About the Data
 Download the Data Data Documentation API Documentation Change Log Glossary
 
