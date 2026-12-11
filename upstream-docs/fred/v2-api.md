@@ -29,11 +29,11 @@ As of November 2026
 
 As of October 2026
 
-3.89%
+4.14%
 
 ### Daily Federal Funds Rate
 
-As of December 9, 2026
+As of December 10, 2026
 
 From Our President & CEO
 
@@ -45,7 +45,7 @@ News Release
 
 Monetary Policy Indicators
 
-## Supply Shocks Surpass Demand in Spurring Excess Inflation
+## Latest Readings on Unemployment and Labor Market Trends
 
 ## What We Do
 

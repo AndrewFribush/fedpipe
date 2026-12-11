@@ -115,9 +115,9 @@ Multiple locations were found. Please select one of the following:
 
 Location Help
 
-# Pacific Storms Impacting the Northwest; Rain Showers and Mountain Snow in the East
+# Pacific Storms Impacting the Northwest; Heavy Rain and Thunderstorms in the Gulf Coast States
 
-A series of Pacific fronts will persist into next week, bringing gusty winds, low-elevation rain, and mountain snow to the Pacific Northwest and extending into the Rockies. Meanwhile, a cold front crossing the Ohio Valley will produce scattered showers across the region and parts of the East Coast, along with mountain snow in the Appalachians through Friday.
+A series of Pacific fronts will continue to bring periods of gusty winds, low elevation rain, and mountain snow over the Pacific Northwest and the Rockies. A storm system will develop in the Gulf that will bring thunderstorms, some severe, and heavy rainfall in the Gulf Coast states beginning Saturday into next week. North of this, a wintry mix is possible in the mid-Mississippi Valley.
 
 Read More >
 

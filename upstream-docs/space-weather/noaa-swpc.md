@@ -100,6 +100,14 @@ More about the NOAA Space Weather Scales
 
 - Noon 10.7cm Radio Flux: sfu
 
+Solar Cycle 25 Progression Update
+
+published:
+
+Friday, December 11, 2026 15:31 UTC
+
+Solar Cycle 25 (SC25) peaked in October 2024, but significant activity remains possible in 2027. Despite some notable and impactful space weather events, SC25 has been a bit below average regarding sm...
+
 Sunspot Analysis
 
 published:
@@ -123,14 +131,6 @@ published:
 Thursday, July 23, 2026 17:47 UTC
 
 Coronagraph imagery is now available from NOAA’s Space Weather Observations at L1 to Advance Readiness (SOLAR-1). The Compact Coronagraph 2 (CCOR-2) instrument was declared operational in June 2026, a...
-
-Solar Wind Data and Display Changes
-
-published:
-
-Tuesday, June 30, 2026 21:35 UTC
-
-Solar wind data and display changes on our webpage due to DSCOVR data termination and SOLAR-1 being the primary instrument. Users need to utilize the new solar wind display....
 
 Serving Essential Space Weather Communities
 

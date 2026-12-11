@@ -60,7 +60,7 @@ Disaster Declarations Summaries - v2
 
 Version: 2
 
-Last Data Refresh: 12-10-2026
+Last Data Refresh: 12-11-2026
 
 Key
 Value
@@ -396,5 +396,7 @@ Access the metadata API calls for additional information:
 https://www.fema.gov/api/open/v1/OpenFemaDataSets?$filter=name%20eq%20%27DisasterDeclarationsSummaries%27
 
 https://www.fema.gov/api/open/v1/OpenFemaDataSetFields?$filter=openFemaDataSet%20eq%20%27DisasterDeclarationsSummaries%27%20and%20datasetVersion%20eq%202
+
+Last updated December 11, 2026
 
 Return to top
