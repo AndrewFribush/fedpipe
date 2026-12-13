@@ -48,9 +48,9 @@ INFORMATION
 
 Wireless Emergency Alerts
 
-Weather-Ready Nation
-
 Brochures
+
+Weather-Ready Nation
 
 Cooperative Observers
 
@@ -115,10 +115,9 @@ Multiple locations were found. Please select one of the following:
 
 Location Help
 
-# Pacific Storms Impacting the Northwest; Heavy Rain and Thunderstorms in the Gulf Coast States
+# Heavy Rainfall Across the Southeast and Florida; Snow Continuing in the Northern Rockies
 
-A series of Pacific fronts will continue to bring periods of gusty winds, low elevation rain, and mountain snow over the Pacific Northwest and the Rockies. A storm system will develop in the Gulf that will bring thunderstorms, some severe, and heavy rainfall in the Gulf Coast states beginning Saturday into next week. North of this, a wintry mix is possible in the mid-Mississippi Valley.
-
+Heavy rainfall leading to possible flash flooding, and severe weather is expected across portions of the Southeast and northern Florida through Monday. Flood Watches are in effect. Periods of light to moderate snowfall will continue across the northern Rockies through Monday.
 Read More >
 
 Customize Your Weather.gov

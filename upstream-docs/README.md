@@ -32,6 +32,9 @@ Not mirrored this run (PDF, binary, client-rendered JS app, or fetch error — r
 - `doj-news` — [DOJ Newsroom](https://www.justice.gov/news) — client-rendered
 - `dol` — [DOL API User Guide](https://data.dol.gov/user-guide) — client-rendered
 - `dol` — [DOL Open Data Portal](https://data.dol.gov/) — client-rendered
+- `epa-aqs` — [About AQS Data](https://aqs.epa.gov/aqsweb/documents/about_aqs_data.html) — error: ECONNRESET — kept previous snapshot
+- `epa-aqs` — [AQS API](https://aqs.epa.gov/aqsweb/documents/data_api.html) — error: ECONNRESET — kept previous snapshot
+- `epa-aqs` — [Signup](https://aqs.epa.gov/aqsweb/documents/data_api.html#signup) — error: ECONNRESET — kept previous snapshot
 - `faa` — [Field layout (ardata.pdf)](https://registry.faa.gov/database/ReleasableAircraft.zip) — binary (application/x-zip-compressed)
 - `fara` — [FARA API](https://efile.fara.gov/api) — HTTP 404
 - `fara` — [FARA eFile](https://efile.fara.gov/) — client-rendered
