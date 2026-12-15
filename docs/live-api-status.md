@@ -40,3 +40,17 @@ XDG_CACHE_HOME="$(mktemp -d)" npm run test:live -- -t '^(open-payments |cfpb cfp
 ```
 
 The first live command checks the four earlier baseline repairs. The second checks the remaining affected providers, including all NOAA and CMS tools: seventeen cases passed locally in focused runs. Both commands exclude unrelated cases. A complete keyed nightly run was not repeated locally. To verify the GitHub runner after the fix is published, dispatch the live workflow with `refresh_docs=false`, which leaves the scheduled documentation-writing step disabled.
+
+## Update: December 15, 2026
+
+[Nightly run 49442183885](https://github.com/AndrewFribush/fedpipe/actions/runs/49442183885) still failed 19 cases; the same set (less World Bank) failed every night since at least October 16.
+
+| Source | Failed cases | Evidence | Disposition |
+|---|---:|---|---|
+| CMS Open Payments | 10 | HTTP 403 on the runner, body: "blocked because it was identified as automated or non-browser traffic ... please use a descriptive User-Agent". | The client now sends `fedpipe (https://github.com/AndrewFribush/fedpipe)`, the descriptive agent NWS already uses. All ten pass locally. Locally Node's default agent is also accepted, so only the next GitHub run can confirm the runner fix. |
+| CMS provider data | 4 | HTTP 403 Access Denied on the runner. A bare `node` or browser agent gets 403 from curl locally; the descriptive agent gets 200. | Same User-Agent change. `cms_search`, `cms_hospitals` and `cms_query` pass locally. `cms_nursing_homes` then showed schema drift: dropped `number_of_citations_from_infection_control_inspections`, added three staffing footnote columns and `high_performing_icon`. No tool reads the dropped column; re-recorded. |
+| EPA | 2 | `epa_facilities` dropped `AIRLastFceDate`, added `FacSICDescs`; `epa_drinking_water` dropped `season_begin_date` and `season_end_date`. | No tool reads these columns. `epa_drinking_water` re-recorded from a live run; `epa_facilities` baseline edited to the drift the runner reported, because ECHO rate-limited (HTTP 429) the local run. |
+| FEMA | 1 | `fema_query` dropped `incidentEndDate` for its five sample rows. | The raw API still returns the field when set; the formatter drops all-null columns. Only the optional type field reads it; re-recorded. |
+| World Bank | 2 | 90-second timeouts on December 15 only. | Passes locally; treated as a transient outage, no change. |
+
+The all-null column rule makes some baselines data-dependent (FEMA, SDWIS): a column can disappear for one night's sample rows and return later. Re-record when that happens.

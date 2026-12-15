@@ -20,6 +20,9 @@ import { createClient } from "../../shared/client.js";
 
 const api = createClient({
   baseUrl: "https://openpaymentsdata.cms.gov/api/1",
+  // CMS's edge returns 403 to Node's default User-Agent ("node") and to bare
+  // browser strings (checked 2026-12-15); a descriptive product/URL agent is allowed.
+  defaultHeaders: { "User-Agent": "fedpipe (https://github.com/AndrewFribush/fedpipe)" },
   name: "open-payments",
   rateLimit: { perSecond: 5, burst: 10 },
   cacheTtlMs: 60 * 60 * 1000, // 1 hour -- data updates periodically
