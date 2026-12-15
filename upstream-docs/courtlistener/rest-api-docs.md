@@ -22,19 +22,66 @@ What links here
 
 <p class="lead">APIs for developers and researchers that need granular legal data.</p>
 
-After more than a decade of development, these APIs are powerful. Our [case law API][case-law-api] was the first. Our [PACER][pacer-api] and [oral argument][oral-argument-api] APIs are the biggest. Our [webhooks][webhooks-getting-started] push data to you. Our [citation lookup tool][citation-lookup-api] can fight hallucinations in AI tools.
+After more than a decade of development, these APIs are powerful. Our [case law API][case-law-api] was the first. Our [PACER][pacer-api] and [oral argument][oral-argument-api] APIs are the biggest. Our [Supreme Court APIs][scotus-api] cover every case at the Court since 2000. [Webhooks][webhooks-getting-started] push data to you, and our [citation lookup tool][citation-lookup-api] can fight hallucinations in AI tools.
 
 Let's get started. To see and browse all the API URLs, click the button below:
 
 [Show the APIs](https://www.courtlistener.com/api/rest/v4/){button}
 
-We could have also pulled up that same information using curl, with a command like:
+We could have also pulled up that same information with code like:
 
-```
+{% tabs %}
+
+# cURL
+
+```bash
 curl "https://www.courtlistener.com/api/rest/v4/"
 ```
 
-Note that when you press the button in your browser, you get an HTML result, but when you run `curl` you get a JSON object. This is [discussed in more depth below](#serialization-formats).
+# Python
+
+Install with `uv add httpx`.
+
+```python
+import httpx
+
+response = httpx.get("https://www.courtlistener.com/api/rest/v4/")
+print(response.json())
+```
+
+# TypeScript
+
+```typescript
+const url = "https://www.courtlistener.com/api/rest/v4/";
+const response = await fetch(url);
+console.log(await response.json());
+```
+
+# Java
+
+```java
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+
+public class Example {
+public static void main(String[] args) throws Exception {
+HttpRequest request = HttpRequest.newBuilder()
+.uri(URI.create(
+"https://www.courtlistener.com/api/rest/v4/"))
+.GET()
+.build();
+HttpResponse<String> response = HttpClient.newHttpClient()
+.send(request, HttpResponse.BodyHandlers.ofString());
+System.out.println(response.body());
+}
+}
+```
+
+{% endtabs %}
+
+Note that when you press the button in your browser, you get an HTML result, but when you run code you get a JSON object. This is [discussed in more depth below](#serialization-formats).
 
 > [!WARNING]
 > Something unusual just happened. You didn't authenticate to the API. To encourage experimentation, many of our APIs are open by default. The biggest gotcha people have is that they forget to enable authentication before deploying their code. Don't make this mistake! Remember to add [authentication](#authentication).
@@ -43,9 +90,54 @@ The APIs listed in this response can be used to make queries against our databas
 
 To learn more about an API, you can send an [HTTP OPTIONS][http-options] request, like so:
 
-```
+{% tabs %}
+
+# cURL
+
+```bash
 curl -X OPTIONS "https://www.courtlistener.com/api/rest/v4/"
 ```
+
+# Python
+
+```python
+import httpx
+
+response = httpx.options("https://www.courtlistener.com/api/rest/v4/")
+print(response.json())
+```
+
+# TypeScript
+
+```typescript
+const url = "https://www.courtlistener.com/api/rest/v4/";
+const response = await fetch(url, { method: "OPTIONS" });
+console.log(await response.json());
+```
+
+# Java
+
+```java
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+
+public class Example {
+public static void main(String[] args) throws Exception {
+HttpRequest request = HttpRequest.newBuilder()
+.uri(URI.create(
+"https://www.courtlistener.com/api/rest/v4/"))
+.method("OPTIONS", HttpRequest.BodyPublishers.noBody())
+.build();
+HttpResponse<String> response = HttpClient.newHttpClient()
+.send(request, HttpResponse.BodyHandlers.ofString());
+System.out.println(response.body());
+}
+}
+```
+
+{% endtabs %}
 
 Sending an `OPTIONS` request to an API endpoint is one of the best ways to understand the API.
 
@@ -54,6 +146,7 @@ Sending an `OPTIONS` request to an API endpoint is one of the best ways to under
 [oral-argument-api]: #courtlistener/help/api/rest/v4/oral-arguments
 [webhooks-getting-started]: #courtlistener/help/api/webhooks/getting-started
 [citation-lookup-api]: #courtlistener/help/api/rest/v4/citation-lookup
+[scotus-api]: #courtlistener/help/api/rest/v4/supreme-court-data-apis
 [http-options]: https://developer.mozilla.org/en-US/docs/Web/HTTP/Methods/OPTIONS
 
 ## Support
@@ -75,7 +168,7 @@ It can be helpful to understand the underlying database schema behind our API.
 
 ## API Overview
 
-This section explains the general principles of the API. These principals are driven by the features supported by the [Django REST Framework][drf]. To go deep on any of these sections, we encourage you to check out the documentation there.
+This section explains the general principles of the API. These principles are driven by the features supported by the [Django REST Framework][drf]. To go deep on any of these sections, we encourage you to check out the documentation there.
 
 [drf]: https://www.django-rest-framework.org/
 
@@ -114,12 +207,76 @@ To use token authentication, use the `Authorization` HTTP Header with the word `
 Authorization: Token <your-token-here>
 ```
 
-Using curl, this looks like:
+In code, this looks like:
 
-```
+{% tabs %}
+
+# cURL
+
+```bash
 curl "https://www.courtlistener.com/api/rest/v4/clusters/" \
 --header 'Authorization: Token <your-token-here>'
 ```
+
+# Python
+
+```python
+import httpx
+
+response = httpx.get(
+"https://www.courtlistener.com/api/rest/v4/clusters/",
+headers={"Authorization": "Token <your-token-here>"},
+)
+print(response.json())
+```
+
+# Python (client)
+
+Install our [Python client](https://github.com/freelawproject/courtlistener-api-client) with `uv add courtlistener-api-client`. It sends your token in the `Authorization` header for you.
+
+```python
+from courtlistener import CourtListener
+
+client = CourtListener(api_token="<your-token-here>")
+results = client.clusters.list()
+print(results.get_results())
+```
+
+# TypeScript
+
+```typescript
+const url = "https://www.courtlistener.com/api/rest/v4/clusters/";
+const response = await fetch(url, {
+method: "GET",
+headers: { Authorization: "Token <your-token-here>" },
+});
+console.log(await response.json());
+```
+
+# Java
+
+```java
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+
+public class Example {
+public static void main(String[] args) throws Exception {
+HttpRequest request = HttpRequest.newBuilder()
+.uri(URI.create(
+"https://www.courtlistener.com/api/rest/v4/clusters/"))
+.header("Authorization", "Token <your-token-here>")
+.GET()
+.build();
+HttpResponse<String> response = HttpClient.newHttpClient()
+.send(request, HttpResponse.BodyHandlers.ofString());
+System.out.println(response.body());
+}
+}
+```
+
+{% endtabs %}
 
 Note that quotes are used to enclose the whitespace in the header.
 
@@ -136,16 +293,73 @@ If your token is accidentally revealed, it can be [reset via your account profil
 
 #### Cookie Authentication
 
-To use Cookie Authentication [log into Courtlistener][sign-in] and pass the cookie value using the standard cookie headers.
+To use Cookie Authentication [log into CourtListener][sign-in] and pass the cookie value using the standard cookie headers.
 
 #### HTTP Basic Authentication
 
-To use HTTP Basic Authentication using curl, you might do something like this:
+To use HTTP Basic Authentication, you might do something like this:
 
-```
+{% tabs %}
+
+# cURL
+
+```bash
 curl --user "harvey:your-password" \
 "https://www.courtlistener.com/api/rest/v4/clusters/"
 ```
+
+# Python
+
+```python
+import httpx
+
+response = httpx.get(
+"https://www.courtlistener.com/api/rest/v4/clusters/",
+auth=("harvey", "your-password"),
+)
+print(response.json())
+```
+
+# TypeScript
+
+```typescript
+const url = "https://www.courtlistener.com/api/rest/v4/clusters/";
+const credentials = btoa("harvey:your-password");
+const response = await fetch(url, {
+method: "GET",
+headers: { Authorization: `Basic ${credentials}` },
+});
+console.log(await response.json());
+```
+
+# Java
+
+```java
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+
+public class Example {
+public static void main(String[] args) throws Exception {
+String credentials = Base64.getEncoder().encodeToString(
+"harvey:your-password".getBytes(StandardCharsets.UTF_8));
+HttpRequest request = HttpRequest.newBuilder()
+.uri(URI.create(
+"https://www.courtlistener.com/api/rest/v4/clusters/"))
+.header("Authorization", "Basic " + credentials)
+.GET()
+.build();
+HttpResponse<String> response = HttpClient.newHttpClient()
+.send(request, HttpResponse.BodyHandlers.ofString());
+System.out.println(response.body());
+}
+}
+```
+
+{% endtabs %}
 
 You can also do it in your browser with a url like:
 
@@ -199,12 +413,64 @@ text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8
 
 This states that `text/html` is the preferred serialization format. The API respects that, returning HTML when requested by a browser and returning JSON when no `Accept` header is provided, because JSON is the default.
 
-If you wish to set the `Accept` header using a tool like curl, you can do so using the `--header` flag:
+Set the `Accept` header:
 
-```
+{% tabs %}
+
+# cURL
+
+```bash
 curl --header "Accept: application/xml" \
 "https://www.courtlistener.com/api/rest/v4/clusters/"
 ```
+
+# Python
+
+```python
+import httpx
+
+response = httpx.get(
+"https://www.courtlistener.com/api/rest/v4/clusters/",
+headers={"Accept": "application/xml"},
+)
+print(response.text)
+```
+
+# TypeScript
+
+```typescript
+const url = "https://www.courtlistener.com/api/rest/v4/clusters/";
+const response = await fetch(url, {
+method: "GET",
+headers: { Accept: "application/xml" },
+});
+console.log(await response.text());
+```
+
+# Java
+
+```java
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+
+public class Example {
+public static void main(String[] args) throws Exception {
+HttpRequest request = HttpRequest.newBuilder()
+.uri(URI.create(
+"https://www.courtlistener.com/api/rest/v4/clusters/"))
+.header("Accept", "application/xml")
+.GET()
+.build();
+HttpResponse<String> response = HttpClient.newHttpClient()
+.send(request, HttpResponse.BodyHandlers.ofString());
+System.out.println(response.body());
+}
+}
+```
+
+{% endtabs %}
 
 All data is serialized using the utf-8 charset.
 
@@ -251,6 +517,12 @@ Use this API to build your own collection of case law, complete complex legal re
 We have almost half a billion PACER-related items in the [RECAP Archive][r] including dockets, entries, documents, parties, and attorneys. Use these APIs to access and understand this data.
 
 [Learn More](#courtlistener/help/api/rest/v4/pacer-data){button}
+
+### Supreme Court Data APIs
+
+We track every case at the Supreme Court and gather new docket entries and documents within minutes of when they are filed. Use these APIs to access Supreme Court dockets, docket entries, and documents from 2000 to the present.
+
+[Learn More](#courtlistener/help/api/rest/v4/supreme-court-data-apis){button}
 
 ### RECAP APIs
 
@@ -340,7 +612,7 @@ Like the rest of the CourtListener platform, this API and its documentation are 
 
 To update this documentation, use the Feedback link at the top of any page, which allows you to suggest tweaks or send notes.
 
-Getting this kind support is one of the most rewarding things possible for an organization like ours and is a major goal of [Free Law Project][flp]. Many of the features you use on CourtListener were built by volunteers. We're building something together.
+Getting this kind of support is one of the most rewarding things possible for an organization like ours and is a major goal of [Free Law Project][flp]. Many of the features you use on CourtListener were built by volunteers. We're building something together.
 
 [cl-github]: https://github.com/freelawproject/courtlistener
 [flp]: https://free.law
@@ -366,17 +638,46 @@ Additionally, we regularly perform bulk tasks on our servers and maintain [a pub
 
 APIs for developers and researchers that need granular legal data.
 
-After more than a decade of development, these APIs are powerful. Our case law API was the first. Our PACER and oral argument APIs are the biggest. Our webhooks push data to you. Our citation lookup tool can fight hallucinations in AI tools.
+After more than a decade of development, these APIs are powerful. Our case law API was the first. Our PACER and oral argument APIs are the biggest. Our Supreme Court APIs cover every case at the Court since 2000. Webhooks push data to you, and our citation lookup tool can fight hallucinations in AI tools.
 
 Let's get started. To see and browse all the API URLs, click the button below:
 
 Show the APIs
 
-We could have also pulled up that same information using curl, with a command like:
+We could have also pulled up that same information with code like:
 
 curl "https://www.courtlistener.com/api/rest/v4/"
 
-Note that when you press the button in your browser, you get an HTML result, but when you run curl you get a JSON object. This is discussed in more depth below.
+Install with uv add httpx.
+
+import httpx
+
+response = httpx.get("https://www.courtlistener.com/api/rest/v4/")
+print(response.json())
+
+const url = "https://www.courtlistener.com/api/rest/v4/";
+const response = await fetch(url);
+console.log(await response.json());
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+
+public class Example {
+public static void main(String[] args) throws Exception {
+HttpRequest request = HttpRequest.newBuilder()
+.uri(URI.create(
+"https://www.courtlistener.com/api/rest/v4/"))
+.GET()
+.build();
+HttpResponse<String> response = HttpClient.newHttpClient()
+.send(request, HttpResponse.BodyHandlers.ofString());
+System.out.println(response.body());
+}
+}
+
+Note that when you press the button in your browser, you get an HTML result, but when you run code you get a JSON object. This is discussed in more depth below.
 
 Warning
 
@@ -387,6 +688,33 @@ The APIs listed in this response can be used to make queries against our databas
 To learn more about an API, you can send an HTTP OPTIONS request, like so:
 
 curl -X OPTIONS "https://www.courtlistener.com/api/rest/v4/"
+
+import httpx
+
+response = httpx.options("https://www.courtlistener.com/api/rest/v4/")
+print(response.json())
+
+const url = "https://www.courtlistener.com/api/rest/v4/";
+const response = await fetch(url, { method: "OPTIONS" });
+console.log(await response.json());
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+
+public class Example {
+public static void main(String[] args) throws Exception {
+HttpRequest request = HttpRequest.newBuilder()
+.uri(URI.create(
+"https://www.courtlistener.com/api/rest/v4/"))
+.method("OPTIONS", HttpRequest.BodyPublishers.noBody())
+.build();
+HttpResponse<String> response = HttpClient.newHttpClient()
+.send(request, HttpResponse.BodyHandlers.ofString());
+System.out.println(response.body());
+}
+}
 
 Sending an OPTIONS request to an API endpoint is one of the best ways to understand the API.
 
@@ -407,7 +735,7 @@ Study the Data Models
 
 ## API Overview
 
-This section explains the general principles of the API. These principals are driven by the features supported by the Django REST Framework. To go deep on any of these sections, we encourage you to check out the documentation there.
+This section explains the general principles of the API. These principles are driven by the features supported by the Django REST Framework. To go deep on any of these sections, we encourage you to check out the documentation there.
 
 ### Permissions
 
@@ -441,10 +769,52 @@ To use token authentication, use the Authorization HTTP Header with the word Tok
 
 Authorization: Token <your-token-here>
 
-Using curl, this looks like:
+In code, this looks like:
 
 curl "https://www.courtlistener.com/api/rest/v4/clusters/" \
 --header 'Authorization: Token <your-token-here>'
+
+import httpx
+
+response = httpx.get(
+"https://www.courtlistener.com/api/rest/v4/clusters/",
+headers={"Authorization": "Token <your-token-here>"},
+)
+print(response.json())
+
+Install our Python client with uv add courtlistener-api-client. It sends your token in the Authorization header for you.
+
+from courtlistener import CourtListener
+
+client = CourtListener(api_token="<your-token-here>")
+results = client.clusters.list()
+print(results.get_results())
+
+const url = "https://www.courtlistener.com/api/rest/v4/clusters/";
+const response = await fetch(url, {
+method: "GET",
+headers: { Authorization: "Token <your-token-here>" },
+});
+console.log(await response.json());
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+
+public class Example {
+public static void main(String[] args) throws Exception {
+HttpRequest request = HttpRequest.newBuilder()
+.uri(URI.create(
+"https://www.courtlistener.com/api/rest/v4/clusters/"))
+.header("Authorization", "Token <your-token-here>")
+.GET()
+.build();
+HttpResponse<String> response = HttpClient.newHttpClient()
+.send(request, HttpResponse.BodyHandlers.ofString());
+System.out.println(response.body());
+}
+}
 
 Note that quotes are used to enclose the whitespace in the header.
 
@@ -460,14 +830,53 @@ If your token is accidentally revealed, it can be reset via your account profile
 
 #### Cookie Authentication
 
-To use Cookie Authentication log into Courtlistener and pass the cookie value using the standard cookie headers.
+To use Cookie Authentication log into CourtListener and pass the cookie value using the standard cookie headers.
 
 #### HTTP Basic Authentication
 
-To use HTTP Basic Authentication using curl, you might do something like this:
+To use HTTP Basic Authentication, you might do something like this:
 
 curl --user "harvey:your-password" \
 "https://www.courtlistener.com/api/rest/v4/clusters/"
+
+import httpx
+
+response = httpx.get(
+"https://www.courtlistener.com/api/rest/v4/clusters/",
+auth=("harvey", "your-password"),
+)
+print(response.json())
+
+const url = "https://www.courtlistener.com/api/rest/v4/clusters/";
+const credentials = btoa("harvey:your-password");
+const response = await fetch(url, {
+method: "GET",
+headers: { Authorization: `Basic ${credentials}` },
+});
+console.log(await response.json());
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+
+public class Example {
+public static void main(String[] args) throws Exception {
+String credentials = Base64.getEncoder().encodeToString(
+"harvey:your-password".getBytes(StandardCharsets.UTF_8));
+HttpRequest request = HttpRequest.newBuilder()
+.uri(URI.create(
+"https://www.courtlistener.com/api/rest/v4/clusters/"))
+.header("Authorization", "Basic " + credentials)
+.GET()
+.build();
+HttpResponse<String> response = HttpClient.newHttpClient()
+.send(request, HttpResponse.BodyHandlers.ofString());
+System.out.println(response.body());
+}
+}
 
 You can also do it in your browser with a url like:
 
@@ -518,10 +927,44 @@ text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8
 
 This states that text/html is the preferred serialization format. The API respects that, returning HTML when requested by a browser and returning JSON when no Accept header is provided, because JSON is the default.
 
-If you wish to set the Accept header using a tool like curl, you can do so using the --header flag:
+Set the Accept header:
 
 curl --header "Accept: application/xml" \
 "https://www.courtlistener.com/api/rest/v4/clusters/"
+
+import httpx
+
+response = httpx.get(
+"https://www.courtlistener.com/api/rest/v4/clusters/",
+headers={"Accept": "application/xml"},
+)
+print(response.text)
+
+const url = "https://www.courtlistener.com/api/rest/v4/clusters/";
+const response = await fetch(url, {
+method: "GET",
+headers: { Accept: "application/xml" },
+});
+console.log(await response.text());
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+
+public class Example {
+public static void main(String[] args) throws Exception {
+HttpRequest request = HttpRequest.newBuilder()
+.uri(URI.create(
+"https://www.courtlistener.com/api/rest/v4/clusters/"))
+.header("Accept", "application/xml")
+.GET()
+.build();
+HttpResponse<String> response = HttpClient.newHttpClient()
+.send(request, HttpResponse.BodyHandlers.ofString());
+System.out.println(response.body());
+}
+}
 
 All data is serialized using the utf-8 charset.
 
@@ -564,6 +1007,12 @@ Learn More
 ### PACER Data APIs
 
 We have almost half a billion PACER-related items in the RECAP Archive including dockets, entries, documents, parties, and attorneys. Use these APIs to access and understand this data.
+
+Learn More
+
+### Supreme Court Data APIs
+
+We track every case at the Supreme Court and gather new docket entries and documents within minutes of when they are filed. Use these APIs to access Supreme Court dockets, docket entries, and documents from 2000 to the present.
 
 Learn More
 
@@ -645,7 +1094,7 @@ Learn More
 
 ## Available Jurisdictions
 
-We currently have [[ court_count ]] jurisdictions that can be accessed with our APIs. Details about the jurisdictions that are available, including all abbreviations, can be found here.
+We currently have 3,364 jurisdictions that can be accessed with our APIs. Details about the jurisdictions that are available, including all abbreviations, can be found here.
 
 ## Upgrades and Fixes
 
@@ -653,7 +1102,7 @@ Like the rest of the CourtListener platform, this API and its documentation are 
 
 To update this documentation, use the Feedback link at the top of any page, which allows you to suggest tweaks or send notes.
 
-Getting this kind support is one of the most rewarding things possible for an organization like ours and is a major goal of Free Law Project. Many of the features you use on CourtListener were built by volunteers. We're building something together.
+Getting this kind of support is one of the most rewarding things possible for an organization like ours and is a major goal of Free Law Project. Many of the features you use on CourtListener were built by volunteers. We're building something together.
 
 ## Maintenance Schedule
 
@@ -665,9 +1114,9 @@ Additionally, we regularly perform bulk tasks on our servers and maintain a publ
 
 View the Change Log
 
-20,670 views
+23,465 views
 
-Last updated 2 months, 3 weeks ago
+Last updated 3 minutes ago
 
 Creator:
 

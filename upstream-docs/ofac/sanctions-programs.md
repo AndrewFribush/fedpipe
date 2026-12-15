@@ -140,7 +140,7 @@ Rough Diamond Trade Controls
 Jun 18, 2018
 
 Russian Harmful Foreign Activities Sanctions
-Dec 08, 2026
+Dec 14, 2026
 
 Somalia Sanctions
 Dec 07, 2026

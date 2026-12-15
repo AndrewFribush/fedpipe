@@ -6,13 +6,6 @@ Source: https://www.nationsreportcard.gov/api_documentation.aspx
 
 NAEP Data Service API
 
-MENU
-CLOSE
-
-SEARCH
-
-# ​​​​​​​​​​​​​​​​NAEP Data Service API
-
 Are you interested in obtaining NAEP results in a machine-readable format? Do you create your own data visualizations or use tools for data analytics?
 
 The ins​​truction​​​​s below will help you to directly query the NAEP Data Service API to acquire JSON of the same results available in the
@@ -234,8 +227,6 @@ Back to Top
 
 ##
 Parameter Values
-
-###
 
 ### Subject and Subscale
 
@@ -1000,105 +991,3 @@ Numeric Value | Actual Bit Number | Note Text
 268435456 | 29 | Some respondents did not receive this question based on their response to a previous question in the survey, and those respondents are included in the "missing" category.
 
 Back to Top
-
-​
-
-- Download Data Tables
-
-- Customize Data Tables
-
-Download data summarizing:
-
-- participation rates
-
-- inclusion rates and other information about students with disabilities (SD) and English learners (EL)
-
-Subject
-
-Arts
-Civics
-Geography
-Long-Term Trend Reading & Mathematics at Age 9
-Long-Term Trend Reading & Mathematics at Age 13
-Mathematics (National)
-Mathematics {State/District} -->
-Mathematics (Grade 12)
-Reading (National)
-Reading (State/District) -->
-Reading (Grade 12)
-Science
-Technology & Engineering Literacy
-U.S. History
-Vocabulary
-
-excel filepdf file
-
-Generate custom tables by selecting criteria below:
-
-Jurisdiction
-
-Select a Jurisdiction
-National
-States
-Districts
-
-Grade
-
-Select a Grade
-Grade 4
-Grade 8
-Grade 12
-
-Subject
-
-Select a Subject
-Civics
-Economics
-Geography
-Mathematics
-Music
-Reading
-Science
-Technology & Engineering Literacy
-U.S. History
-Visual Arts
-Vocabulary
-Writing
-
-Statistic
-
-Average Score
-Percentages
-Achievement Level
-Percentiles
-
-Variable
-Overall
-
-Overall
-Gender
-Race/Ethnicity
-Region
-Type of School
-Charter Schools
-NSLP Eligibility
-Parental Education
-School Location
-Students with Disabilities
-English Learners
-
-create table
-
-Related Links
-
-- About The Nation's Report Card
-
-- About National Assessment of Educational Progress (NAEP)
-
-- Contacts
-
-- FAQs
-
-- Glossary
-
-FOLLOW US

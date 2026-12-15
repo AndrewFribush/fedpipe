@@ -8,9 +8,9 @@ Federal Reserve Bank of St. Louis | Economic Resources and Data
 
 COMMITTED TO A STRONG AND RESILIENT ECONOMY FOR ALL
 
-## Hyperscalers’ Financing of the AI Investment Boom
+## Interview on CNBC’s “Squawk Box”
 
-A look at debt, shareholder payouts, operating income and cash flow reveals differences in how data center builders and semiconductor producers fund investment.
+St. Louis Fed President Alberto Musalem said he remains focused on bringing inflation back to 2% in a timely manner. Watch his Dec. 14 interview. (Photo courtesy of CNBC.)
 
 ## Pulse of the Economy
 
@@ -33,11 +33,11 @@ As of October 2026
 
 ### Daily Federal Funds Rate
 
-As of December 10, 2026
+As of December 11, 2026
 
-From Our President & CEO
+Economic Data
 
-## Pres. Musalem's Remarks and Community Engagement
+## Latest Regional Economic Data and Analysis
 
 News Release
 

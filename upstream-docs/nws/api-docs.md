@@ -48,9 +48,9 @@ INFORMATION
 
 Wireless Emergency Alerts
 
-Brochures
-
 Weather-Ready Nation
+
+Brochures
 
 Cooperative Observers
 
@@ -115,9 +115,9 @@ Multiple locations were found. Please select one of the following:
 
 Location Help
 
-# Heavy Rainfall Across the Southeast and Florida; Snow Continuing in the Northern Rockies
+# Heavy Rain and Severe Thunderstorms in Florida; Snow in the Midwest and Northwest
 
-Heavy rainfall leading to possible flash flooding, and severe weather is expected across portions of the Southeast and northern Florida through Monday. Flood Watches are in effect. Periods of light to moderate snowfall will continue across the northern Rockies through Monday.
+Widespread showers and severe thunderstorms will produce heavy to excessive rainfall across the coastal Southeast and northern and central Florida through tonight. Damaging wind gusts and a few tornadoes are possible for much of the Florida Peninsula. Snow is expected across portions of the southern Plains/Mid-Mississippi Valley into the Lower Great Lakes and the Cascades and northern Rockies.
 Read More >
 
 Customize Your Weather.gov

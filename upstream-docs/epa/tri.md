@@ -20,18 +20,18 @@ A lock () or https:// means you’ve safely connected to the .gov website. Share
 Toxics Release Inventory (TRI) Program
 
 ##
+2025 TRI Data Available
+
+Get the most recent data on industrial management of toxic chemicals at facilities during the 2025 calendar year. Filter TRI tools and datasets based on topics of interest and preferred outputs.
+
+- Get the data
+
+##
 40 Years of the Toxics Release Inventory
 
 The Toxics Release Inventory is 40! TRI was created to help communities make more informed decisions that impact their health and environment.
 
 - Learn more about TRI
-
-##
-Get TRI Data
-
-Filter TRI tools and datasets based on topics of interest and preferred outputs.
-
-- Get the data
 
 ##
 TRI Resources for Teachers and Students
@@ -76,4 +76,4 @@ Use esta herramienta de búsqueda en español
 
 TRI Program Contacts to ask a question, provide feedback, or report a problem.
 
-Last updated on October 16, 2026
+Last updated on December 14, 2026
