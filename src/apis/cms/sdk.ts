@@ -15,6 +15,9 @@ import { createClient } from "../../shared/client.js";
 
 const api = createClient({
   baseUrl: "https://data.cms.gov/provider-data/api/1",
+  // CMS's edge returns 403 to Node's default User-Agent ("node") and to bare
+  // browser strings (checked 2026-12-15); a descriptive product/URL agent is allowed.
+  defaultHeaders: { "User-Agent": "fedpipe (https://github.com/AndrewFribush/fedpipe)" },
   name: "cms",
   rateLimit: { perSecond: 5, burst: 10 },
   cacheTtlMs: 24 * 60 * 60 * 1000, // 24 hours — provider data updates monthly/quarterly
