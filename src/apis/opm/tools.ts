@@ -3,7 +3,8 @@ import type { Tool } from "fastmcp";
 import { agencyWorkforce, occupationWorkforce, SNAPSHOT_LABEL } from "./sdk.js";
 import { listResponse, emptyResponse } from "../../shared/response.js";
 
-const usd = (n: number) => `$${n.toLocaleString()}`;
+const count = (n: number | null) => n?.toLocaleString() ?? "unknown";
+const usd = (n: number | null) => n === null ? "unknown" : `$${n.toLocaleString()}`;
 
 export const tools: Tool<any, any>[] = [
   {
@@ -12,7 +13,7 @@ export const tools: Tool<any, any>[] = [
       "Federal civilian workforce for an agency by name: total employees, average salary, and the top states by headcount. Aggregated OPM FedScope data (no individual salaries). Keyless.",
     annotations: { title: "OPM: Agency Workforce", readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     parameters: z.object({
-      agency: z.string().describe("Agency name (substring) — e.g. 'Veterans Affairs', 'Treasury', 'NASA'"),
+      agency: z.string().trim().min(1).describe("Agency name (substring), e.g. 'Veterans Affairs', 'Treasury', 'NASA'"),
     }),
     execute: async (args) => {
       const rows = await agencyWorkforce(args.agency);
@@ -22,11 +23,15 @@ export const tools: Tool<any, any>[] = [
         {
           items: rows.map(a => ({
             agency: a.agency,
-            employees: a.employees.toLocaleString(),
+            employees: count(a.employees),
             avgSalary: usd(a.avgSalary),
-            topStates: a.topStates.map(s => `${s.state}: ${s.employees.toLocaleString()} (${usd(s.avgSalary)})`),
+            employeesWithSalary: a.employeesWithSalary,
+            rowsMissingEmployeeCount: a.rowsMissingEmployeeCount,
+            stateCount: a.stateCount,
+            topStates: a.topStates.map(s => `${s.state}: ${count(s.employees)} (${usd(s.avgSalary)})`),
           })),
           total: rows.length,
+          meta: { period: SNAPSHOT_LABEL, salaryUnit: "USD", employeeUnit: "employees", statesPerAgencyLimit: 8 },
         },
       );
     },
@@ -37,8 +42,8 @@ export const tools: Tool<any, any>[] = [
       "Government-wide federal workforce for an occupation/job series by title: total employees, average salary, and average years of service. Aggregated OPM FedScope data. Keyless.",
     annotations: { title: "OPM: Occupation Workforce", readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     parameters: z.object({
-      occupation: z.string().describe("Occupation title (substring) — e.g. 'Nurse', 'Economist', 'Air Traffic'"),
-      limit: z.number().int().max(50).default(15).describe("Max matching occupations (default 15)"),
+      occupation: z.string().trim().min(1).describe("Occupation title (substring), e.g. 'Nurse', 'Economist', 'Air Traffic'"),
+      limit: z.number().int().min(1).max(50).default(15).describe("Max matching occupations (default 15)"),
     }),
     execute: async (args) => {
       const rows = await occupationWorkforce(args.occupation);
@@ -46,10 +51,12 @@ export const tools: Tool<any, any>[] = [
       return listResponse(
         `${rows.length} occupation(s) match "${args.occupation}" (FedScope ${SNAPSHOT_LABEL}), most-staffed first`,
         {
-          items: rows.slice(0, args.limit).map(o => ({
+          maxItems: args.limit,
+          meta: { period: SNAPSHOT_LABEL, salaryUnit: "USD", employeeUnit: "employees", serviceUnit: "years" },
+          items: rows.map(o => ({
             occupation: o.occupation,
             family: o.family,
-            employees: o.employees.toLocaleString(),
+            employees: count(o.employees),
             avgSalary: usd(o.avgSalary),
             avgYearsService: o.avgYearsService,
           })),

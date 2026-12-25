@@ -149,14 +149,6 @@ export const DATASETS = {
 
 // ─── Helpers ─────────────────────────────────────────────────────────
 
-function extractDistributionId(detail: CmsDatasetDetail): string | null {
-  // Find the first CSV distribution
-  if (detail.distribution?.length) {
-    return detail.distribution[0].identifier ?? null;
-  }
-  return null;
-}
-
 function simplifyDataset(raw: Record<string, unknown>): CmsDatasetSummary {
   const keywords = Array.isArray(raw.keyword)
     ? raw.keyword.map((k: any) => (typeof k === "string" ? k : k?.data ?? "")).filter(Boolean)
@@ -176,28 +168,31 @@ function simplifyDataset(raw: Record<string, unknown>): CmsDatasetSummary {
 
 // ─── Public API ──────────────────────────────────────────────────────
 
-/**
- * Search CMS Provider Data catalog by keyword.
- */
+/** Search CMS Provider Data catalog. The legacy array returns the first 25 matches. */
 export async function searchDatasets(keyword: string): Promise<CmsDatasetSummary[]> {
-  const res = (await api.get("/metastore/schemas/dataset/items", {
-    "show-reference-ids": "",
-  })) as Record<string, unknown>[];
+  return (await searchDatasetsPage(keyword)).items;
+}
 
-  if (!Array.isArray(res)) return [];
+/** Search the catalog and return the total and position of the next page. */
+export async function searchDatasetsPage(keyword: string, offset = 0, limit = 25): Promise<{
+  items: CmsDatasetSummary[]; total: number; offset: number; limit: number; nextOffset?: number;
+}> {
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit <= 0) {
+    throw new Error("CMS catalog offset must be a nonnegative integer and limit must be a positive integer.");
+  }
+  const res = await api.get<Record<string, unknown>[]>("/metastore/schemas/dataset/items");
 
-  // Client-side keyword filter (DKAN API returns all items)
+  if (!Array.isArray(res) || res.some(item => typeof item?.identifier !== "string" || typeof item?.title !== "string")) {
+    throw new Error("CMS: unexpected dataset catalog response");
+  }
+
   const kw = keyword.toLowerCase();
-  const matches = res.filter((item) => {
-    const title = ((item.title as string) ?? "").toLowerCase();
-    const desc = ((item.description as string) ?? "").toLowerCase();
-    const keywords = Array.isArray(item.keyword)
-      ? item.keyword.map((k: any) => (typeof k === "string" ? k : k?.data ?? "").toLowerCase())
-      : [];
-    return title.includes(kw) || desc.includes(kw) || keywords.some((k: string) => k.includes(kw));
-  });
-
-  return matches.slice(0, 25).map(simplifyDataset);
+  const matches = res.map(simplifyDataset).filter(item =>
+    item.title.toLowerCase().includes(kw) || item.description.toLowerCase().includes(kw) ||
+    item.keyword?.some(value => value.toLowerCase().includes(kw)));
+  const items = matches.slice(offset, offset + limit);
+  return { items, total: matches.length, offset, limit,
+    nextOffset: offset + limit < matches.length ? offset + limit : undefined };
 }
 
 /**
@@ -208,7 +203,9 @@ export async function getDatasetDetails(datasetId: string): Promise<CmsDatasetDe
     const res = (await api.get(`/metastore/schemas/dataset/items/${datasetId}`, {
       "show-reference-ids": "",
     })) as Record<string, unknown>;
-    if (!res || !res.identifier) return null;
+    if (typeof res?.identifier !== "string" || !res.identifier) {
+      throw new Error("CMS: unexpected dataset detail response");
+    }
 
     const distributions = Array.isArray(res.distribution)
       ? res.distribution.map((d: any) => ({
@@ -225,14 +222,14 @@ export async function getDatasetDetails(datasetId: string): Promise<CmsDatasetDe
       modified: (res.modified as string) ?? undefined,
       distribution: distributions,
     };
-  } catch {
-    return null;
+  } catch (error) {
+    if (error instanceof Error && error.message === "cms: HTTP 404") return null;
+    throw error;
   }
 }
 
 /**
- * Query data from a CMS dataset. The SDK resolves the distribution UUID
- * automatically from the dataset identifier.
+ * Query the datastore directly using the CMS dataset identifier.
  */
 export async function queryDataset(opts: {
   datasetId: string;
@@ -255,6 +252,9 @@ export async function queryDataset(opts: {
   // Add conditions
   if (opts.conditions) {
     opts.conditions.forEach((cond, i) => {
+      if (!cond.property.trim() || !cond.value.trim()) {
+        throw new Error("CMS filter property and value must both be nonempty.");
+      }
       params[`conditions[${i}][property]`] = cond.property;
       params[`conditions[${i}][value]`] = cond.value;
       if (cond.operator) params[`conditions[${i}][operator]`] = cond.operator;
@@ -262,8 +262,12 @@ export async function queryDataset(opts: {
   }
 
   const res = (await api.get(`/datastore/query/${distId}/0`, params)) as Record<string, unknown>;
-  const results = Array.isArray(res?.results) ? (res.results as Record<string, unknown>[]) : [];
-  const count = typeof res?.count === "number" ? res.count : results.length;
+  if (!Array.isArray(res?.results)) throw new Error("CMS: unexpected datastore response without results");
+  const results = res.results as Record<string, unknown>[];
+  const count = res.count;
+  if (count !== undefined && (typeof count !== "number" || !Number.isSafeInteger(count) || count < results.length)) {
+    throw new Error("CMS: unexpected datastore record count");
+  }
 
   return { results, count, limit: opts.limit ?? 50, offset: opts.offset ?? 0 };
 }

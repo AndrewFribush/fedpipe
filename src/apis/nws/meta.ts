@@ -10,7 +10,7 @@ export default {
   category: "Environment",
   description: "Real-time U.S. weather forecasts (7-day and hourly), active weather alerts, and station observations from the National Weather Service. Complements the historical-only noaa module.",
   workflow: "nws_forecast or nws_forecast_hourly for a lat/lon (resolves the gridpoint automatically). For alerts use nws_alerts_active by state, zone, or point. For station observations use nws_stations_near → nws_observation_latest.",
-  tips: "Lat/lon are decimal degrees. Forecasts use US units (°F, mph). Observations use SI units (°C, m/s, Pa). No API key required — a polite User-Agent is sent automatically; override with NWS_USER_AGENT env var.",
+  tips: "Lat/lon are decimal degrees. Forecasts use US units (°F, mph). Observations report temperature in °C, wind speed in km/h, and pressure in Pa. Override the default User-Agent with NWS_USER_AGENT.",
   domains: ["environment"],
   crossRef: [
     { question: "disasters", route: "nws_alerts_active (live tornado/flood/winter storm warnings by area=STATE)" },

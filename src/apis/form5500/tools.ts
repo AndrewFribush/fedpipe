@@ -33,7 +33,7 @@ export const tools: Tool<any, any>[] = [
       ein: z.string().optional().describe("Sponsor EIN (9 digits, dashes ok) — exact match"),
       state: z.string().optional().describe("2-letter sponsor state — e.g. 'WA'"),
       year: z.number().int().optional().describe(`Plan year dataset (default ${DEFAULT_YEAR}; 2023-2025 available)`),
-      limit: z.number().int().max(100).default(20).describe("Max results (default 20), ordered by active participants"),
+      limit: z.number().int().min(1).max(100).default(20).describe("Max results (default 20), ordered by active participants"),
     }),
     execute: async (args) => {
       if (!args.name && !args.ein && !args.state) {
@@ -45,14 +45,14 @@ export const tools: Tool<any, any>[] = [
       }
       return listResponse(
         `${total.toLocaleString()} Form 5500 (${year}) filing(s) match, showing ${rows.length} by participant count`,
-        { items: rows.map(brief), total, meta: { ...status } },
+        { items: rows.map(brief), total, meta: { ...status, year, returned: rows.length, omitted: total - rows.length } },
       );
     },
   },
   {
     name: "form5500_sponsor",
     description:
-      "All Form 5500 plans filed by one sponsor, by EIN — a company's full benefit-plan footprint for a year (retirement + welfare plans, participant totals). Use the EIN from form5500_search, or a company's EIN from resolve_entity/SEC filings.",
+      "All Form 5500 plans filed by one sponsor, by EIN, for the requested filing year. Includes retirement and welfare plans with participant totals and reporting coverage. Use the EIN from form5500_search, or a company's EIN from resolve_entity/SEC filings.",
     annotations: { title: "Form 5500: Sponsor Plans", readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     parameters: z.object({
       ein: z.string().describe("Sponsor EIN (9 digits, dashes ok)"),
@@ -63,19 +63,29 @@ export const tools: Tool<any, any>[] = [
       if (!rows.length) {
         return emptyResponse(`No Form 5500 (${year}) plans for EIN ${args.ein}. This dataset covers larger plans (100+ participants) and DFEs; small plans file 5500-SF (a separate dataset).`, { ...status });
       }
-      const totalActive = rows.reduce((n, r) => n + (r.activeParticipants ?? 0), 0);
-      return recordResponse(
-        `${rows[0].sponsor} (EIN ${args.ein}): ${rows.length} plan(s) in ${year}, ${totalActive.toLocaleString()} total active participants`,
-        {
+      const counts = rows.flatMap(row => row.activeParticipants === null ? [] : [row.activeParticipants]);
+      const missing = rows.length - counts.length;
+      const subtotal = counts.length ? counts.reduce((sum, count) => sum + count, 0) : null;
+      const coverage = subtotal === null ? "active participant total unknown"
+        : missing ? `${subtotal.toLocaleString()} reported active participants (partial, ${missing} plan(s) missing counts)`
+        : `${subtotal.toLocaleString()} total active participants`;
+      const freshness = status.stale ? ", using a cached index after a source refresh failure" : "";
+      return JSON.stringify({
+        summary: `${rows[0].sponsor} (EIN ${args.ein}): ${rows.length} plan(s) in ${year}, ${coverage}${freshness}`,
+        dataType: "record",
+        record: {
           sponsor: rows[0].sponsor,
           ein: args.ein,
           year,
           planCount: rows.length,
-          totalActiveParticipants: totalActive,
+          totalActiveParticipants: subtotal,
+          plansWithActiveParticipants: counts.length,
+          plansMissingActiveParticipants: missing,
+          activeParticipantsPartial: missing > 0,
           plans: rows.map(brief),
         },
-        { ...status },
-      );
+        meta: status,
+      });
     },
   },
   {

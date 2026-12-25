@@ -232,6 +232,20 @@ export interface EventGroup {
   otherNumAtRisk?: number;
 }
 
+interface MeasureDenominator {
+  units?: string;
+  counts?: { groupId?: string; value?: string }[];
+}
+
+interface MeasureClass {
+  title?: string;
+  denoms?: MeasureDenominator[];
+  categories?: {
+    title?: string;
+    measurements?: { groupId?: string; value?: string; spread?: string; lowerLimit?: string; upperLimit?: string; comment?: string }[];
+  }[];
+}
+
 /** Outcome measure. */
 export interface OutcomeMeasure {
   type?: string;
@@ -243,6 +257,9 @@ export interface OutcomeMeasure {
   unitOfMeasure?: string;
   timeFrame?: string;
   groups?: Array<{ id?: string; title?: string; description?: string }>;
+  classes?: MeasureClass[];
+  denoms?: MeasureDenominator[];
+  dispersionType?: string;
   [key: string]: unknown;
 }
 
@@ -257,7 +274,9 @@ export interface ResultsSection {
   baselineCharacteristicsModule?: {
     populationDescription?: string;
     groups?: Array<{ id?: string; title?: string; description?: string }>;
-    measures?: unknown[];
+    typeUnitsAnalyzed?: string;
+    denoms?: MeasureDenominator[];
+    measures?: { title?: string; unitOfMeasure?: string; classes?: MeasureClass[]; [key: string]: unknown }[];
   };
   outcomeMeasuresModule?: {
     outcomeMeasures?: OutcomeMeasure[];

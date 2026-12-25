@@ -16,6 +16,7 @@ import {
   getVersion,
   clearCache as sdkClearCache,
   type Study,
+  type PagedStudies,
 } from "./sdk.js";
 import {
   TRIAL_STATUSES,
@@ -25,6 +26,7 @@ import {
   AGENCY_CLASSES,
   FIELD_STATS_TYPES,
   SEARCH_DEFAULT_FIELDS,
+  type TrialLocation,
 } from "./types.js";
 import { listResponse, recordResponse, emptyResponse } from "../../shared/response.js";
 import { keysEnum, describeEnum } from "../../shared/enum-utils.js";
@@ -57,7 +59,7 @@ function studyToRecord(study: Study): Record<string, unknown> {
     enrollmentType: design?.enrollmentInfo?.type ?? null,
     startDate: status?.startDateStruct?.date ?? null,
     primaryCompletionDate: status?.primaryCompletionDateStruct?.date ?? null,
-    hasResults: study.hasResults ?? false,
+    hasResults: study.hasResults,
   };
 
   const collabs = sponsor?.collaborators?.map((c) => c.name).join(", ");
@@ -82,6 +84,62 @@ function studyToRecord(study: Study): Record<string, unknown> {
   }
 
   return record;
+}
+
+function studyPageResponse(
+  page: PagedStudies,
+  items: Record<string, unknown>[],
+  scope: string,
+  details: Record<string, unknown>,
+) {
+  const total = page.totalCount ?? null;
+  const meta = { ...details, nextPageToken: page.nextPageToken, returned: items.length };
+  if (!items.length && !page.nextPageToken && total === 0) {
+    return emptyResponse(`No clinical trials found ${scope}.`, { ...meta, total });
+  }
+  const matchCount = total === null ? "total unavailable" : `${total.toLocaleString()} total`;
+  const continuation = page.nextPageToken ? ", another page available" : "";
+  return JSON.stringify({
+    summary: `Clinical trials ${scope}: ${matchCount}, ${items.length} on this page${continuation}.`,
+    dataType: "list",
+    data: {
+      items: items.map(item => Object.fromEntries(Object.entries(item).filter(([, value]) => value != null))),
+      total,
+      truncated: !!page.nextPageToken,
+    },
+    meta,
+  });
+}
+
+const siteLimit = 3;
+const milesToKm = 1.609344;
+function nearbySites(locations: TrialLocation[], latitude: number, longitude: number, radiusKm: number) {
+  const radians = Math.PI / 180;
+  function distance(lat: number, lon: number) {
+    const h = Math.sin((lat - latitude) * radians / 2) ** 2 +
+      Math.cos(latitude * radians) * Math.cos(lat * radians) * Math.sin((lon - longitude) * radians / 2) ** 2;
+    return 6371.0088 * 2 * Math.asin(Math.sqrt(Math.min(1, h)));
+  }
+  const inRadius = [];
+  let sitesWithoutCoordinates = 0;
+  for (const { geoPoint, facility, city, state, country, status } of locations) {
+    const lat = geoPoint?.lat;
+    const lon = geoPoint?.lon;
+    if (lat === undefined || lon === undefined || !Number.isFinite(lat) ||
+      !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+      sitesWithoutCoordinates++;
+      continue;
+    }
+    const distanceKm = distance(lat, lon);
+    if (distanceKm <= radiusKm) inRadius.push({ facility, city, state, country, status, distanceKm });
+  }
+  inRadius.sort((a, b) => a.distanceKm - b.distanceKm);
+  return {
+    nearestLocations: inRadius.slice(0, siteLimit),
+    matchingLocationCount: inRadius.length,
+    sitesWithoutCoordinates,
+    nearestLocationsTruncated: inRadius.length > siteLimit,
+  };
 }
 
 // ─── Tools ───────────────────────────────────────────────────────────
@@ -144,16 +202,9 @@ export const tools: Tool<any, any>[] = [
         pageToken: args.page_token,
         fields: [...SEARCH_DEFAULT_FIELDS],
       });
-      if (!data.studies?.length) return emptyResponse("No clinical trials found matching the criteria.");
-
-      const items = data.studies.map(studyToRecord);
-      const meta: Record<string, unknown> = { total: data.totalCount ?? items.length };
-      if (data.nextPageToken) meta.nextPageToken = data.nextPageToken;
-
-      return listResponse(
-        `${(data.totalCount ?? items.length).toLocaleString()} total trials found (showing ${data.studies.length})`,
-        { items, ...meta },
-      );
+      return studyPageResponse(data, data.studies.map(studyToRecord), "matching the criteria", {
+        pageSize: args.page_size, pageToken: args.page_token,
+      });
     },
   },
 
@@ -240,7 +291,7 @@ export const tools: Tool<any, any>[] = [
     }),
     execute: async (args) => {
       const study = await getTrialDetail(args.nct_id, {
-        fields: ["NCTId", "BriefTitle", "OverallStatus", "HasResults", "ResultsSection"],
+        fields: ["NCTId", "BriefTitle", "OverallStatus", "HasResults", "ResultsFirstPostDate", "ResultsSection"],
       });
 
       if (!study.hasResults && !study.resultsSection) {
@@ -248,10 +299,12 @@ export const tools: Tool<any, any>[] = [
       }
 
       const results = study.resultsSection;
+      if (!results) throw new Error("ClinicalTrials.gov: study reports posted results but the results section is missing");
       const record: Record<string, unknown> = {
         nctId: study.protocolSection?.identificationModule?.nctId ?? args.nct_id,
         title: study.protocolSection?.identificationModule?.briefTitle ?? null,
         status: study.protocolSection?.statusModule?.overallStatus ?? null,
+        resultsFirstPostDate: study.protocolSection?.statusModule?.resultsFirstPostDateStruct?.date,
       };
 
       // Participant flow
@@ -264,10 +317,15 @@ export const tools: Tool<any, any>[] = [
         };
       }
 
+      if (results.baselineCharacteristicsModule) {
+        record.baselineCharacteristics = results.baselineCharacteristicsModule;
+      }
+
       // Outcome measures
       const outMeasures = results?.outcomeMeasuresModule?.outcomeMeasures;
       if (outMeasures?.length) {
         record.outcomeMeasures = outMeasures.map((om) => ({
+          ...om,
           type: om.type ?? null,
           title: om.title ?? null,
           description: om.description?.slice(0, 500) ?? null,
@@ -285,19 +343,21 @@ export const tools: Tool<any, any>[] = [
           timeFrame: ae.timeFrame ?? null,
           description: ae.description ?? null,
           groups: ae.eventGroups?.map((g) => ({
+            id: g.id,
             title: g.title,
-            deathsAffected: g.deathsNumAffected ?? 0,
-            deathsAtRisk: g.deathsNumAtRisk ?? 0,
-            seriousAffected: g.seriousNumAffected ?? 0,
-            seriousAtRisk: g.seriousNumAtRisk ?? 0,
-            otherAffected: g.otherNumAffected ?? 0,
-            otherAtRisk: g.otherNumAtRisk ?? 0,
+            deathsAffected: g.deathsNumAffected ?? null,
+            deathsAtRisk: g.deathsNumAtRisk ?? null,
+            seriousAffected: g.seriousNumAffected ?? null,
+            seriousAtRisk: g.seriousNumAtRisk ?? null,
+            otherAffected: g.otherNumAffected ?? null,
+            otherAtRisk: g.otherNumAtRisk ?? null,
           })) ?? [],
-          seriousEventCount: ae.seriousEvents?.length ?? 0,
-          otherEventCount: ae.otherEvents?.length ?? 0,
+          seriousEventCount: ae.seriousEvents?.length,
+          otherEventCount: ae.otherEvents?.length,
           topSeriousEvents: ae.seriousEvents?.slice(0, 10).map((e) => ({
             term: e.term,
             organSystem: e.organSystem,
+            stats: e.stats,
           })) ?? [],
         };
       }
@@ -306,7 +366,12 @@ export const tools: Tool<any, any>[] = [
       const limitations = results?.moreInfoModule?.limitationsAndCaveats?.description;
       if (limitations) record.limitations = limitations;
 
-      return recordResponse(`Results for ${record.nctId} — ${record.title ?? "Trial"}`, record);
+      return recordResponse(`Results for ${record.nctId}, ${record.title ?? "Trial"}`, record, {
+        outcomeDescriptionCharacterLimit: 500,
+        seriousEventDetailLimit: 10,
+        otherEventDetailsIncluded: false,
+        participantFlowPeriodsIncluded: false,
+      });
     },
   },
 
@@ -358,13 +423,14 @@ export const tools: Tool<any, any>[] = [
       "Combine with condition or intervention filters to find specific trials nearby.",
     annotations: { title: "ClinicalTrials.gov: By Location", readOnlyHint: true },
     parameters: z.object({
-      latitude: z.number().describe("Latitude of the search center: 38.9072 (Washington DC)"),
-      longitude: z.number().describe("Longitude of the search center: -77.0369 (Washington DC)"),
-      distance: z.string().optional().describe("Search radius with unit: '50mi' (default), '100km'"),
+      latitude: z.number().min(-90).max(90).describe("Latitude of the search center: 38.9072 (Washington DC)"),
+      longitude: z.number().min(-180).max(180).describe("Longitude of the search center: -77.0369 (Washington DC)"),
+      distance: z.string().regex(/^\d+(?:\.\d+)?(?:mi|km)$/).optional().describe("Search radius with unit: '50mi' (default), '100km'"),
       condition: z.string().optional().describe("Filter by condition: 'diabetes', 'breast cancer'"),
       intervention: z.string().optional().describe("Filter by intervention: 'pembrolizumab'"),
       status: z.enum(keysEnum(TRIAL_STATUSES)).optional().describe("Filter by status (default: RECRUITING)"),
       page_size: z.number().int().min(1).max(50).default(10).describe("Results per page (default 10)"),
+      page_token: z.string().optional().describe("Pagination token from the previous response"),
     }),
     execute: async (args) => {
       const dist = args.distance ?? "50mi";
@@ -377,32 +443,23 @@ export const tools: Tool<any, any>[] = [
         status: args.status ?? "RECRUITING",
         pageSize: args.page_size ?? 10,
         sort: ["@relevance"],
-        fields: [...SEARCH_DEFAULT_FIELDS],
+        pageToken: args.page_token,
+        fields: [...SEARCH_DEFAULT_FIELDS, "LocationFacility", "LocationCity", "LocationState",
+          "LocationCountry", "LocationStatus", "LocationGeoPoint"],
       });
 
-      if (!data.studies?.length) {
-        return emptyResponse(`No trials found within ${dist} of (${args.latitude}, ${args.longitude}).`);
-      }
-
-      const items = data.studies.map((s) => {
-        const rec = studyToRecord(s);
-        // Include location details for geo-search results
-        const locs = s.protocolSection?.contactsLocationsModule?.locations;
-        if (locs?.length) {
-          rec.nearestLocations = locs.slice(0, 3).map((l) => ({
-            facility: l.facility ?? null,
-            city: l.city ?? null,
-            state: l.state ?? null,
-            country: l.country ?? null,
-          }));
-        }
-        return rec;
+      const radiusKm = parseFloat(dist) * (dist.endsWith("mi") ? milesToKm : 1);
+      const items = data.studies.map(s => {
+        const record = studyToRecord(s);
+        const locations = s.protocolSection?.contactsLocationsModule?.locations;
+        return locations ? { ...record, ...nearbySites(locations, args.latitude, args.longitude, radiusKm) }
+          : { ...record, siteDataAvailable: false };
       });
-
-      return listResponse(
-        `${(data.totalCount ?? items.length).toLocaleString()} trials within ${dist} of (${args.latitude}, ${args.longitude})`,
-        { items, total: data.totalCount ?? items.length },
-      );
+      return studyPageResponse(data, items, `within ${dist} of (${args.latitude}, ${args.longitude})`, {
+        radius: dist, pageSize: args.page_size, pageToken: args.page_token, nearestLocationsLimit: siteLimit,
+        distanceUnit: "km", status: args.status ?? "RECRUITING",
+        locationsScope: "First five reported sites, which may be outside the search radius",
+      });
     },
   },
 

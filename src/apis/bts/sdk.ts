@@ -44,6 +44,8 @@ export interface TransportStatsRecord {
   u_s_air_carrier_cargo_millions_of_revenue_ton_miles_international?: string;
   // Transit & Highway
   system_use_transit_ridership?: string;
+  system_use_transit_ridership_1?: string;
+  system_use_transit_ridership_2?: string;
   system_use_highway_vehicle?: string;
   // Rail
   system_use_freight_rail?: string;
@@ -98,7 +100,9 @@ export interface BorderCrossingRecord {
 export const TRANSPORT_FIELDS = {
   u_s_airline_traffic_total_non_seasonally_adjusted: "U.S. airline passenger traffic (total, not SA)",
   u_s_marketing_air_carriers_on_time_performance_percent: "Airline on-time performance (%)",
-  system_use_transit_ridership: "Transit ridership",
+  system_use_transit_ridership: "Urban rail transit ridership",
+  system_use_transit_ridership_1: "Fixed-route bus transit ridership",
+  system_use_transit_ridership_2: "Other transit modes ridership",
   transportation_services_index_freight: "Transportation Services Index — Freight",
   transportation_services_index_passenger: "Transportation Services Index — Passenger",
   transportation_services_index_combined: "Transportation Services Index — Combined",
@@ -170,7 +174,9 @@ export async function getTransportStats(opts?: {
   if (opts?.where) wheres.push(opts.where);
   if (wheres.length) params.$where = wheres.join(" AND ");
 
-  return api.get<TransportStatsRecord[]>(`/${DATASETS.monthly_stats.id}.json`, params);
+  const rows = await api.get<TransportStatsRecord[]>(`/${DATASETS.monthly_stats.id}.json`, params);
+  if (!Array.isArray(rows)) throw new Error("BTS: unexpected transportation statistics response");
+  return rows;
 }
 
 /**
@@ -193,7 +199,7 @@ export async function getBorderCrossings(opts?: {
   const params: Record<string, string | number | undefined> = {
     $limit: opts?.limit ?? 20,
     $offset: opts?.offset,
-    $order: opts?.order ?? "date DESC",
+    $order: opts?.order ?? "date DESC, port_code ASC, measure ASC, :id ASC",
   };
 
   const wheres: string[] = [];
@@ -204,7 +210,9 @@ export async function getBorderCrossings(opts?: {
   if (opts?.where) wheres.push(opts.where);
   if (wheres.length) params.$where = wheres.join(" AND ");
 
-  return api.get<BorderCrossingRecord[]>(`/${DATASETS.border_crossings.id}.json`, params);
+  const rows = await api.get<BorderCrossingRecord[]>(`/${DATASETS.border_crossings.id}.json`, params);
+  if (!Array.isArray(rows)) throw new Error("BTS: unexpected border crossing response");
+  return rows;
 }
 
 /** Clear cached responses. */

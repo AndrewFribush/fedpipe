@@ -4,7 +4,7 @@
 
 import { z } from "zod";
 import type { Tool } from "fastmcp";
-import { searchFoods, getFood, listFoods, DATA_TYPES } from "./sdk.js";
+import { searchFoods, getFood, listFoods } from "./sdk.js";
 import { listResponse, recordResponse, emptyResponse } from "../../shared/response.js";
 
 function formatNutrient(n: { nutrientName?: string; value?: number; amount?: number; unitName?: string; nutrient?: { name?: string; unitName?: string } }) {
@@ -14,6 +14,21 @@ function formatNutrient(n: { nutrientName?: string; value?: number; amount?: num
   const name = n.nutrientName ?? n.nutrient?.name;
   const unit = n.unitName ?? n.nutrient?.unitName ?? "";
   return val !== undefined && name ? `${name}: ${val} ${unit}`.trim() : null;
+}
+
+function servingSize(food: { servingSize?: number; servingSizeUnit?: string }) {
+  const amount = food.servingSize;
+  if (typeof amount !== "number" || !Number.isFinite(amount)) return {};
+  const unit = food.servingSizeUnit?.trim() || undefined;
+  return {
+    servingSize: unit ? `${amount} ${unit}` : `${amount} (unit not reported)`,
+    servingSizeAmount: amount, servingSizeUnit: unit,
+  };
+}
+
+function publication(food: { publicationDate?: string; publishedDate?: string }) {
+  const date = food.publicationDate ?? food.publishedDate;
+  return { published: date, publicationDate: date };
 }
 
 export const tools: Tool<any, any>[] = [
@@ -29,18 +44,28 @@ export const tools: Tool<any, any>[] = [
       query: z.string().describe("Food search term (e.g. 'chicken breast', 'cheddar cheese', 'apple')"),
       dataType: z.array(z.enum(["Foundation", "Branded", "SR Legacy", "Survey (FNDDS)"])).optional().describe("Filter by data type"),
       brandOwner: z.string().optional().describe("Filter by brand owner for branded foods (e.g. 'Kraft', 'General Mills')"),
-      pageSize: z.number().int().max(200).default(25).describe("Results per page (default 25, max 200)"),
-      pageNumber: z.number().int().optional().describe("Page number (1-based)"),
+      pageSize: z.number().int().min(1).max(200).default(25).describe("Results per page (default 25, max 200)"),
+      pageNumber: z.number().int().min(1).optional().describe("Page number (1-based)"),
       sortBy: z.enum(["dataType.keyword", "lowercaseDescription.keyword", "fdcId", "publishedDate"]).optional().describe("Sort field"),
       sortOrder: z.enum(["asc", "desc"]).optional().describe("Sort direction"),
     }),
     execute: async (args) => {
       const data = await searchFoods(args);
-      if (!data.foods?.length) return emptyResponse(`No foods found for '${args.query}'.`);
+      const { totalHits, totalPages, currentPage } = data;
+      const requestedPage = args.pageNumber ?? currentPage;
+      const meta = { totalHits, totalPages, currentPage, requestedPage, pageSize: args.pageSize,
+        returned: data.foods.length, nutrientLimit: 15,
+        nextPage: currentPage < totalPages ? currentPage + 1 : undefined };
+      if (!data.foods.length) {
+        const message = totalHits === 0 ? `No foods found for '${args.query}'.`
+          : `Requested page ${requestedPage} is empty for '${args.query}'. USDA reports ${totalHits} matches across ${totalPages} page(s).`;
+        return emptyResponse(message, meta);
+      }
       return listResponse(
         `Found ${data.totalHits} foods matching '${args.query}', showing ${data.foods.length} (page ${data.currentPage} of ${data.totalPages})`,
         {
           total: data.totalHits,
+          meta,
           items: data.foods.map(f => ({
             fdcId: f.fdcId,
             description: f.description,
@@ -48,7 +73,8 @@ export const tools: Tool<any, any>[] = [
             brandOwner: f.brandOwner,
             brandName: f.brandName,
             ingredients: f.ingredients,
-            servingSize: f.servingSize ? `${f.servingSize} ${f.servingSizeUnit || "g"}` : undefined,
+            ...servingSize(f),
+            ...publication(f),
             nutrients: f.foodNutrients?.slice(0, 15).map(formatNutrient).filter(Boolean),
           })),
         },
@@ -77,9 +103,9 @@ export const tools: Tool<any, any>[] = [
           brandOwner: food.brandOwner,
           brandName: food.brandName,
           ingredients: food.ingredients,
-          servingSize: food.servingSize ? `${food.servingSize} ${food.servingSizeUnit || "g"}` : undefined,
+          ...servingSize(food),
           category: food.foodCategory?.description,
-          published: food.publishedDate,
+          ...publication(food),
           nutrients: food.foodNutrients?.map(formatNutrient).filter(Boolean),
         },
       );
@@ -94,22 +120,25 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "USDA FoodData: List Foods", readOnlyHint: true },
     parameters: z.object({
       dataType: z.array(z.enum(["Foundation", "Branded", "SR Legacy", "Survey (FNDDS)"])).optional().describe("Filter by data type"),
-      pageSize: z.number().int().max(200).default(25).describe("Results per page (default 25, max 200)"),
-      pageNumber: z.number().int().optional().describe("Page number (1-based)"),
+      pageSize: z.number().int().min(1).max(200).default(25).describe("Results per page (default 25, max 200)"),
+      pageNumber: z.number().int().min(1).optional().describe("Page number (1-based)"),
       sortBy: z.enum(["dataType.keyword", "lowercaseDescription.keyword", "fdcId", "publishedDate"]).optional().describe("Sort field"),
       sortOrder: z.enum(["asc", "desc"]).optional().describe("Sort direction"),
     }),
     execute: async (args) => {
       const data = await listFoods(args);
-      if (!data?.length) return emptyResponse("No foods found.");
+      const page = args.pageNumber ?? 1;
+      const meta = { page, pageSize: args.pageSize, returned: data.length, dataType: args.dataType };
+      if (!data.length) return emptyResponse(`No foods on page ${page}.`, meta);
       return listResponse(
-        `Returned ${data.length} foods${args.dataType ? ` (${args.dataType.join(", ")})` : ""}`,
+        `Returned ${data.length} foods on page ${page}${args.dataType ? ` (${args.dataType.join(", ")})` : ""}`,
         {
+          meta,
           items: data.map(f => ({
             fdcId: f.fdcId,
             description: f.description,
             dataType: f.dataType,
-            published: f.publishedDate,
+            ...publication(f),
           })),
         },
       );

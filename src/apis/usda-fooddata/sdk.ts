@@ -50,6 +50,7 @@ export interface FoodSearchItem {
   gtinUpc?: string;
   ingredients?: string;
   publishedDate?: string;
+  publicationDate?: string;
   servingSize?: number;
   servingSizeUnit?: string;
   foodCategory?: string;
@@ -79,6 +80,7 @@ export interface FoodDetail {
   foodCategory?: { description: string; id: number };
   foodNutrients: FoodNutrient[];
   publishedDate?: string;
+  publicationDate?: string;
   [key: string]: unknown;
 }
 
@@ -88,6 +90,7 @@ export interface FoodListItem {
   description: string;
   dataType: string;
   publishedDate?: string;
+  publicationDate?: string;
   foodCode?: string;
   foodNutrients?: FoodNutrient[];
   [key: string]: unknown;
@@ -121,7 +124,7 @@ export async function searchFoods(opts: {
   sortOrder?: string;
   brandOwner?: string;
 }): Promise<FoodSearchResult> {
-  return api.get<FoodSearchResult>("/foods/search", {
+  const result = await api.get<FoodSearchResult>("/foods/search", {
     query: opts.query,
     dataType: opts.dataType,
     pageSize: opts.pageSize,
@@ -130,6 +133,11 @@ export async function searchFoods(opts: {
     sortOrder: opts.sortOrder,
     brandOwner: opts.brandOwner,
   });
+  if (!Array.isArray(result?.foods) || !Number.isSafeInteger(result.totalHits) || result.totalHits < result.foods.length ||
+    !Number.isSafeInteger(result.totalPages) || result.totalPages < 0) {
+    throw new Error("USDA FoodData: unexpected food search page");
+  }
+  return result;
 }
 
 /**
@@ -155,13 +163,15 @@ export async function listFoods(opts: {
   sortBy?: string;
   sortOrder?: string;
 } = {}): Promise<FoodListItem[]> {
-  return api.get<FoodListItem[]>("/foods/list", {
+  const list = await api.get<FoodListItem[]>("/foods/list", {
     dataType: opts.dataType,
     pageSize: opts.pageSize,
     pageNumber: opts.pageNumber,
     sortBy: opts.sortBy,
     sortOrder: opts.sortOrder,
   });
+  if (!Array.isArray(list)) throw new Error("USDA FoodData: unexpected food list response");
+  return list;
 }
 
 /** Clear cached responses. */
