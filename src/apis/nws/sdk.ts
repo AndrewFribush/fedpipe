@@ -19,8 +19,9 @@ const USER_AGENT =
   process.env.NWS_USER_AGENT?.trim() ||
   "fedpipe (https://github.com/AndrewFribush/fedpipe)";
 
+const NWS_ORIGIN = "https://api.weather.gov";
 const api = createClient({
-  baseUrl: "https://api.weather.gov",
+  baseUrl: NWS_ORIGIN,
   name: "nws",
   defaultHeaders: { "User-Agent": USER_AGENT, Accept: "application/geo+json" },
   rateLimit: { perSecond: 5, burst: 10 },
@@ -91,8 +92,8 @@ export interface Station {
   name: string;
   elevationMeters: number | null;
   timeZone: string;
-  latitude: number;
-  longitude: number;
+  latitude: number | null;
+  longitude: number | null;
 }
 
 /** Latest observation from a station (SI units). */
@@ -112,7 +113,8 @@ export interface Observation {
 // ─── Helpers ─────────────────────────────────────────────────────────
 
 interface FeatureCollection<P> {
-  features?: Array<{ id: string; properties: P }>;
+  features?: Array<{ id: string; properties: P; geometry?: { coordinates?: [number, number] } | null }>;
+  pagination?: { next: string };
 }
 interface Feature<P> {
   id?: string;
@@ -281,7 +283,10 @@ export async function getActiveAlerts(opts: {
     severity: opts.severity,
     urgency: opts.urgency,
   });
-  return (data.features ?? []).map(mapAlert);
+  if (!Array.isArray(data?.features) || data.features.some(f => !f?.properties?.event)) {
+    throw new Error("NWS: incomplete active alerts response. Expected a GeoJSON features array with alert records.");
+  }
+  return data.features.map(mapAlert);
 }
 
 /** Get a single alert by its URN (e.g. "urn:oid:2.49.0.1.840…"). Full URLs are also accepted.
@@ -305,25 +310,68 @@ export async function getAlertTypes(): Promise<string[]> {
   return data.eventTypes ?? [];
 }
 
-/** List observation stations near a lat/lon. `limit` is applied client-side
- *  (the upstream endpoint does not accept a query limit). */
+const stationPageLimit = 20;
+
+function stationPagePath(next: string, currentPath: string): string {
+  const url = new URL(next, new URL(currentPath, NWS_ORIGIN));
+  const isStationList = /^\/(?:gridpoints\/[^/]+\/[^/]+\/|points\/[^/]+\/)?stations\/?$/.test(url.pathname);
+  if (url.origin !== NWS_ORIGIN || url.username || url.password || !isStationList || url.hash) {
+    throw new Error("NWS: invalid station pagination link");
+  }
+  return url.pathname + url.search;
+}
+
+/** List stations and report whether more records remain in the source. */
+export async function getStationsNearPage(opts: { lat: number; lon: number; limit?: number }): Promise<{
+  stations: Station[]; partial: boolean; pagesFetched: number; stoppedAtPageLimit: boolean;
+}> {
+  const limit = opts.limit ?? Infinity;
+  if (opts.limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) {
+    throw new Error("NWS station limit must be a nonnegative integer.");
+  }
+  if (!limit) return { stations: [], partial: true, pagesFetched: 0, stoppedAtPageLimit: false };
+  let path = `/points/${opts.lat},${opts.lon}/stations`;
+  const visited = new Set<string>();
+  const stations = new Map<string, Station>();
+  while (path && visited.size < stationPageLimit) {
+    if (visited.has(path)) throw new Error("NWS: station pagination repeated a page");
+    visited.add(path);
+    const data = await api.get<FeatureCollection<any>>(path);
+    if (!Array.isArray(data?.features)) throw new Error("NWS: incomplete station response without features");
+    for (const feature of data.features) {
+      const props = feature?.properties;
+      if (!props?.stationIdentifier) throw new Error("NWS: station response missing a station identifier");
+      if (stations.has(props.stationIdentifier)) continue;
+      const coords = feature.geometry?.coordinates;
+      stations.set(props.stationIdentifier, {
+        stationIdentifier: props.stationIdentifier,
+        name: props.name,
+        elevationMeters: num(props.elevation),
+        timeZone: props.timeZone,
+        latitude: coords?.[1] ?? null,
+        longitude: coords?.[0] ?? null,
+      });
+    }
+    const next = data.pagination?.next;
+    if (data.pagination && (typeof next !== "string" || !next.trim())) {
+      throw new Error("NWS: station response missing its pagination link");
+    }
+    path = next ? stationPagePath(next, path) : "";
+    if (stations.size >= limit) break;
+  }
+  return {
+    stations: [...stations.values()].slice(0, limit),
+    partial: Boolean(path) || stations.size > limit,
+    pagesFetched: visited.size,
+    stoppedAtPageLimit: Boolean(path) && stations.size < limit,
+  };
+}
+
+/** List observation stations near a lat/lon, up to the requested limit. */
 export async function getStationsNear(opts: { lat: number; lon: number; limit?: number }): Promise<Station[]> {
-  const data = await api.get<FeatureCollection<any>>(
-    `/points/${opts.lat},${opts.lon}/stations`,
-  );
-  const all = (data.features ?? []).map((f) => {
-    const p = f.properties;
-    const coords = (f as any).geometry?.coordinates ?? [null, null];
-    return {
-      stationIdentifier: p.stationIdentifier,
-      name: p.name,
-      elevationMeters: num(p.elevation),
-      timeZone: p.timeZone,
-      latitude: coords[1] ?? 0,
-      longitude: coords[0] ?? 0,
-    };
-  });
-  return opts.limit !== undefined ? all.slice(0, opts.limit) : all;
+  const result = await getStationsNearPage(opts);
+  if (result.stoppedAtPageLimit) throw new Error(`NWS: station search incomplete after ${result.pagesFetched} pages`);
+  return result.stations;
 }
 
 /** Get the latest observation from a station (SI units). Returns null if the

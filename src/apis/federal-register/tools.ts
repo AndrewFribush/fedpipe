@@ -12,7 +12,7 @@ import {
   listAgencies,
   getCurrentPublicInspection,
   getSuggestedSearches,
-  type FRDocument,
+  type FRDocument, type FRSearchResult,
 } from "./sdk.js";
 import { listResponse, recordResponse, tableResponse, emptyResponse } from "../../shared/response.js";
 
@@ -32,6 +32,18 @@ function summarizeDoc(d: FRDocument) {
   };
 }
 
+function documentPage(label: string, data: FRSearchResult, perPage: number, period: Record<string, unknown>) {
+  const page = data.page ?? 1;
+  const total = data.count;
+  const returned = data.results.length;
+  const meta = { page, perPage, total, returned, totalPages: data.total_pages, ...period,
+    nextPage: page < data.total_pages ? page + 1 : undefined };
+  if (!returned) return emptyResponse(
+    total ? `${label}: page ${page} is empty (${total} total matches).` : `${label}: no matches.`, meta);
+  return listResponse(`${label}: ${total} total, showing ${returned} on page ${page} of ${data.total_pages}`,
+    { items: data.results.map(summarizeDoc), total, meta });
+}
+
 export const tools: Tool<any, any>[] = [
   {
     name: "fr_executive_orders",
@@ -48,12 +60,7 @@ export const tools: Tool<any, any>[] = [
     }),
     execute: async ({ keyword, president, year, per_page, page }) => {
       const data = await searchExecutiveOrders({ keyword, president, year, per_page, page });
-      const results = data.results ?? [];
-      if (!results.length) return emptyResponse("No executive orders found.");
-      return listResponse(
-        `Executive orders: ${data.count} total, showing ${results.length}`,
-        { items: results.map(summarizeDoc), total: data.count, meta: { totalPages: data.total_pages } },
-      );
+      return documentPage("Executive orders", data, per_page, { year });
     },
   },
 
@@ -70,16 +77,12 @@ export const tools: Tool<any, any>[] = [
       president: z.string().optional().describe("President slug: 'donald-trump', 'joe-biden', 'barack-obama', 'george-w-bush', 'william-j-clinton'"),
       start_date: z.string().optional().describe("Start date YYYY-MM-DD"),
       end_date: z.string().optional().describe("End date YYYY-MM-DD"),
+      page: z.number().int().positive().optional().describe("Page number (default: 1)"),
       per_page: z.number().int().positive().max(100).default(20).describe("Results per page (default: 20)"),
     }),
-    execute: async ({ keyword, doc_type, president, start_date, end_date, per_page }) => {
-      const data = await searchPresidentialDocuments({ keyword, doc_type, president, start_date, end_date, per_page });
-      const results = data.results ?? [];
-      if (!results.length) return emptyResponse("No presidential documents found.");
-      return listResponse(
-        `Presidential documents: ${data.count} total, showing ${results.length}`,
-        { items: results.map(summarizeDoc), total: data.count, meta: { totalPages: data.total_pages } },
-      );
+    execute: async ({ keyword, doc_type, president, start_date, end_date, per_page, page }) => {
+      const data = await searchPresidentialDocuments({ keyword, doc_type, president, start_date, end_date, per_page, page });
+      return documentPage("Presidential documents", data, per_page, { startDate: start_date, endDate: end_date });
     },
   },
 
@@ -95,17 +98,13 @@ export const tools: Tool<any, any>[] = [
       agency: z.string().optional().describe("Agency slug, e.g. 'environmental-protection-agency', 'securities-and-exchange-commission'"),
       start_date: z.string().optional().describe("Start date YYYY-MM-DD"),
       end_date: z.string().optional().describe("End date YYYY-MM-DD"),
+      page: z.number().int().positive().optional().describe("Page number (default: 1)"),
       per_page: z.number().int().positive().max(100).default(20).describe("Results per page (default: 20)"),
       significant: z.boolean().optional().describe("Only show significant/major rules (true/false)"),
     }),
-    execute: async ({ keyword, doc_type, agency, start_date, end_date, per_page, significant }) => {
-      const data = await searchRules({ keyword, doc_type, agency, start_date, end_date, per_page, significant });
-      const results = data.results ?? [];
-      if (!results.length) return emptyResponse("No rules/notices found.");
-      return listResponse(
-        `Federal Register documents: ${data.count} total, showing ${results.length}`,
-        { items: results.map(summarizeDoc), total: data.count, meta: { totalPages: data.total_pages } },
-      );
+    execute: async ({ keyword, doc_type, agency, start_date, end_date, per_page, page, significant }) => {
+      const data = await searchRules({ keyword, doc_type, agency, start_date, end_date, per_page, page, significant });
+      return documentPage("Federal Register documents", data, per_page, { startDate: start_date, endDate: end_date });
     },
   },
   {
@@ -118,8 +117,9 @@ export const tools: Tool<any, any>[] = [
       document_number: z.string().describe("Federal Register document number: '2024-00001'"),
     }),
     execute: async ({ document_number }) => {
-      const doc = await getDocumentDetail(document_number);
-      if (!doc) return emptyResponse("Document not found.");
+      const doc = await getDocumentDetail(document_number, ["title", "type", "document_number",
+        "publication_date", "agencies", "abstract", "html_url", "pdf_url", "citation", "signing_date",
+        "executive_order_number", "cfr_references"]);
       return recordResponse(
         `${doc.title} (${doc.document_number})`,
         {
@@ -127,13 +127,14 @@ export const tools: Tool<any, any>[] = [
           type: doc.type,
           documentNumber: doc.document_number,
           publicationDate: doc.publication_date,
-          agencies: (doc as any).agencies?.map((a: any) => a.name),
-          abstract: (doc as any).abstract,
+          agencies: doc.agencies?.map(a => a.name ?? a.raw_name),
+          abstract: doc.abstract,
           htmlUrl: doc.html_url,
-          pdfUrl: (doc as any).pdf_url,
-          citation: (doc as any).citation,
-          signingDate: (doc as any).signing_date,
-          executiveOrderNumber: (doc as any).executive_order_number,
+          pdfUrl: doc.pdf_url,
+          citation: doc.citation,
+          cfrReferences: doc.cfr_references,
+          signingDate: doc.signing_date,
+          executiveOrderNumber: doc.executive_order_number,
         },
       );
     },
@@ -149,10 +150,10 @@ export const tools: Tool<any, any>[] = [
     execute: async () => {
       const agencies = await listAgencies();
       if (!agencies?.length) return emptyResponse("No agencies returned.");
-      const top = agencies.filter((a: any) => !a.parent_id).slice(0, 50);
       return listResponse(
-        `${agencies.length} total agencies (showing ${top.length} top-level)`,
-        { items: top.map((a: any) => ({ name: a.name, shortName: a.short_name, slug: a.slug })), total: agencies.length },
+        `${agencies.length} Federal Register agencies`,
+        { items: agencies.map(a => ({ id: a.id, parentId: a.parent_id, name: a.name,
+          shortName: a.short_name, slug: a.slug, url: a.url })), total: agencies.length },
       );
     },
   },

@@ -26,8 +26,8 @@ const AGENCY_FILE = "Status Employment by Agency and Duty Location_202503_and_20
 const OCC_FILE = "Status Employment by Occupation_202503_and_202409.txt";
 const MEMO_TTL = 24 * 60 * 60 * 1000;
 
-interface AgencyRow { datecode: string; agency: string; subAgency: string; state: string; stateName: string; count: number; avgSalary: number; avgLos: number }
-interface OccRow { datecode: string; family: string; occupation: string; count: number; avgSalary: number; avgLos: number }
+interface AgencyRow { datecode: string; agency: string; subAgency: string; state: string; stateName: string; count: number | null; avgSalary: number | null; avgLos: number | null }
+interface OccRow { datecode: string; family: string; occupation: string; count: number | null; avgSalary: number | null; avgLos: number | null }
 interface Loaded { agency: AgencyRow[]; occupation: OccRow[]; latest: string }
 
 /** Parse a tab-delimited FedScope table into header-keyed rows. */
@@ -46,7 +46,11 @@ function parseTsv(text: string, fields: string[]): Record<string, string>[] {
   return out;
 }
 
-const num = (v: string) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+function num(value?: string): number | null {
+  if (!value?.trim()) return null;
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? number : null;
+}
 
 const snapshot = bulkSnapshot(async (): Promise<Loaded> => {
   const { buffer } = await bulkDownload(SNAPSHOT_URL, { headers: HEADERS }, 32 * 1024 * 1024);
@@ -68,17 +72,43 @@ const snapshot = bulkSnapshot(async (): Promise<Loaded> => {
   return { agency, occupation, latest };
 }, MEMO_TTL);
 
-/** Weighted average of a count-weighted metric. */
-const wavg = (rows: { count: number; avgSalary: number }[]) => {
-  const emp = rows.reduce((s, r) => s + r.count, 0);
-  return emp ? { employees: emp, avgSalary: Math.round(rows.reduce((s, r) => s + r.count * r.avgSalary, 0) / emp) } : { employees: 0, avgSalary: 0 };
-};
+interface WorkforceTotals {
+  employees: number | null;
+  avgSalary: number | null;
+  rowsMissingEmployeeCount: number;
+  employeesWithSalary: number;
+}
 
-export interface AgencyWorkforce {
+/** Weight reported salaries by their reported employee counts. */
+function wavg(rows: { count: number | null; avgSalary: number | null }[]): WorkforceTotals {
+  let employeeCount = 0;
+  let rowsMissingEmployeeCount = 0;
+  let employeesWithSalary = 0;
+  let salarySum = 0;
+  for (const { count, avgSalary } of rows) {
+    if (count === null) { rowsMissingEmployeeCount++; continue; }
+    employeeCount += count;
+    if (avgSalary !== null) {
+      employeesWithSalary += count;
+      salarySum += count * avgSalary;
+    }
+  }
+  return {
+    employees: rowsMissingEmployeeCount ? null : employeeCount,
+    avgSalary: employeesWithSalary ? Math.round(salarySum / employeesWithSalary) : null,
+    rowsMissingEmployeeCount,
+    employeesWithSalary,
+  };
+}
+
+function byHeadcount(a: { employees: number | null }, b: { employees: number | null }) {
+  return (b.employees ?? -1) - (a.employees ?? -1);
+}
+
+export interface AgencyWorkforce extends WorkforceTotals {
   agency: string;
-  employees: number;
-  avgSalary: number;
-  topStates: { state: string; employees: number; avgSalary: number }[];
+  topStates: (WorkforceTotals & { state: string })[];
+  stateCount: number;
 }
 
 /**
@@ -103,7 +133,7 @@ const AGENCY_ALIASES: Record<string, string> = {
 export async function agencyWorkforce(name: string): Promise<AgencyWorkforce[]> {
   const { agency, latest } = await snapshot.get();
   const key = name.trim().toUpperCase();
-  const q = (AGENCY_ALIASES[key] ?? name).toUpperCase();
+  const q = AGENCY_ALIASES[key] ?? key;
   const hits = agency.filter(r => r.datecode === latest && r.agency.toUpperCase().includes(q));
   const byAgency = new Map<string, AgencyRow[]>();
   for (const r of hits) (byAgency.get(r.agency) ?? byAgency.set(r.agency, []).get(r.agency)!).push(r);
@@ -113,21 +143,27 @@ export async function agencyWorkforce(name: string): Promise<AgencyWorkforce[]> 
     for (const r of rows) (byState.get(r.stateName) ?? byState.set(r.stateName, []).get(r.stateName)!).push(r);
     const topStates = [...byState.entries()]
       .map(([state, rs]) => ({ state, ...wavg(rs) }))
-      .sort((a, b) => b.employees - a.employees).slice(0, 8);
-    return { agency: agencyName, ...total, topStates };
-  }).sort((a, b) => b.employees - a.employees);
+      .sort(byHeadcount).slice(0, 8);
+    return { agency: agencyName, ...total, topStates, stateCount: byState.size };
+  }).sort(byHeadcount);
 }
 
-export interface OccupationWorkforce { occupation: string; family: string; employees: number; avgSalary: number; avgYearsService: number }
+export interface OccupationWorkforce {
+  occupation: string;
+  family: string;
+  employees: number | null;
+  avgSalary: number | null;
+  avgYearsService: number | null;
+}
 
 /** Federal workforce for occupations whose title matches `name`. */
 export async function occupationWorkforce(name: string): Promise<OccupationWorkforce[]> {
   const { occupation, latest } = await snapshot.get();
-  const q = name.toUpperCase();
+  const q = name.trim().toUpperCase();
   return occupation
     .filter(r => r.datecode === latest && r.occupation.toUpperCase().includes(q))
     .map(r => ({ occupation: r.occupation, family: r.family, employees: r.count, avgSalary: r.avgSalary, avgYearsService: r.avgLos }))
-    .sort((a, b) => b.employees - a.employees);
+    .sort(byHeadcount);
 }
 
 export function clearCache(): void {

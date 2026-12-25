@@ -49,7 +49,7 @@ export const tools: Tool<any, any>[] = [
       if (!data.series.length) return emptyResponse("No GDP data returned.");
       return tableResponse(
         `BEA National GDP — Table ${data.table} (${data.frequency}): ${data.dataRows} rows, ${data.series.length} series`,
-        { rows: data.series, meta: { table: data.table, frequency: data.frequency, dataRows: data.dataRows } },
+        { rows: data.series, meta: { table: data.table, frequency: data.frequency, dataRows: data.dataRows, requestedYear: year ?? "LAST5" } },
       );
     },
   },
@@ -78,16 +78,18 @@ export const tools: Tool<any, any>[] = [
     }),
     execute: async ({ table_name, geo_fips, line_code, year }) => {
       const data = await getGdpByState({ tableName: table_name, geoFips: geo_fips, lineCode: line_code, year });
-      if (data.states && !data.states.length) return emptyResponse("No state GDP data returned.");
-      if (data.states) {
+      const { states, series, ...coverage } = data;
+      const meta = { ...coverage, gdpMillionsUnit: "millions on the source dollar basis, when reported" };
+      if (states && !states.length) return emptyResponse("No numeric state GDP data returned for the latest period.", meta);
+      if (states) {
         return tableResponse(
-          `GDP by state (${data.year}): ${data.states.length} states, values in ${data.unit}`,
-          { rows: data.states, meta: { year: data.year, unit: data.unit } },
+          `GDP by state (${data.year}): ${states.length} numeric rows, source unit: ${data.unit}`,
+          { rows: states, meta },
         );
       }
       return tableResponse(
         `BEA State GDP for ${data.geoFips}: ${data.series?.length ?? 0} series, values in ${data.unit}`,
-        { rows: data.series ?? [], meta: { geoFips: data.geoFips, unit: data.unit } },
+        { rows: series ?? [], meta },
       );
     },
   },
@@ -117,10 +119,11 @@ export const tools: Tool<any, any>[] = [
     }),
     execute: async ({ table_name, geo_fips, line_code, year }) => {
       const data = await getPersonalIncome({ tableName: table_name, geoFips: geo_fips, lineCode: line_code, year });
-      if (!data.states.length) return emptyResponse("No personal income data returned.");
+      const { states, ...meta } = data;
+      if (!states.length) return emptyResponse("No numeric personal income data returned for the latest period.", meta);
       return tableResponse(
         `BEA Personal Income — ${data.table} (${data.year}): ${data.states.length} areas, values ${data.unit}`,
-        { rows: data.states, meta: { table: data.table, year: data.year, unit: data.unit } },
+        { rows: states, meta },
       );
     },
   },
@@ -152,7 +155,7 @@ export const tools: Tool<any, any>[] = [
       if (!data.industries.length) return emptyResponse("No industry GDP data returned.");
       return tableResponse(
         `BEA GDP by Industry — Table ${data.tableId}: ${data.industries.length} industries`,
-        { rows: data.industries, meta: { tableId: data.tableId } },
+        { rows: data.industries, meta: { tableId: data.tableId, dataRows: data.dataRows, requestedYear: year } },
       );
     },
   },
@@ -256,7 +259,7 @@ export const tools: Tool<any, any>[] = [
       if (!data.series.length) return emptyResponse("No NIPA underlying detail data returned.");
       return tableResponse(
         `NIPA Underlying Detail — ${data.table} (${data.frequency}): ${data.dataRows} rows`,
-        { rows: data.series, meta: { table: data.table, frequency: data.frequency } },
+        { rows: data.series, meta: { table: data.table, frequency: data.frequency, requestedYear: year ?? "LAST5", dataRows: data.dataRows } },
       );
     },
   },
@@ -284,7 +287,7 @@ export const tools: Tool<any, any>[] = [
       if (!data.series.length) return emptyResponse("No fixed assets data returned.");
       return tableResponse(
         `Fixed Assets — ${data.table}: ${data.dataRows} rows`,
-        { rows: data.series, meta: { table: data.table } },
+        { rows: data.series, meta: { table: data.table, requestedYear: year ?? "LAST5", dataRows: data.dataRows } },
       );
     },
   },
@@ -324,7 +327,7 @@ export const tools: Tool<any, any>[] = [
       if (!data.series.length) return emptyResponse("No international transactions data returned.");
       return tableResponse(
         `BEA International Transactions: ${data.dataRows} rows, ${data.series.length} series`,
-        { rows: data.series },
+        { rows: data.series, meta: { requestedYear: year ?? "ALL", dataRows: data.dataRows } },
       );
     },
   },
@@ -361,7 +364,7 @@ export const tools: Tool<any, any>[] = [
       if (!data.series.length) return emptyResponse("No international investment data returned.");
       return tableResponse(
         `BEA International Investment Position: ${data.dataRows} rows, ${data.series.length} series`,
-        { rows: data.series },
+        { rows: data.series, meta: { requestedYear: year ?? "ALL", dataRows: data.dataRows } },
       );
     },
   },
@@ -403,7 +406,7 @@ export const tools: Tool<any, any>[] = [
       if (!data.series.length) return emptyResponse("No international services trade data returned.");
       return tableResponse(
         `BEA International Services Trade: ${data.dataRows} rows, ${data.series.length} series`,
-        { rows: data.series },
+        { rows: data.series, meta: { requestedYear: year ?? "ALL", dataRows: data.dataRows } },
       );
     },
   },
@@ -459,8 +462,8 @@ export const tools: Tool<any, any>[] = [
       });
       if (!data.data.length) return emptyResponse("No multinational enterprise data returned.");
       return tableResponse(
-        `BEA MNE (${data.params.direction}, ${data.params.classification}): ${data.dataRows} rows`,
-        { rows: data.data, meta: data.params },
+        `BEA MNE (${data.params.direction}, ${data.params.classification}): showing ${data.data.length} of ${data.dataRows} rows`,
+        { rows: data.data, total: data.dataRows, meta: { ...data.params, returned: data.data.length, omitted: data.dataRows - data.data.length } },
       );
     },
   },
@@ -487,8 +490,8 @@ export const tools: Tool<any, any>[] = [
       const data = await getInputOutput({ tableId: table_id, year });
       if (!data.data.length) return emptyResponse("No input-output data returned.");
       return tableResponse(
-        `BEA Input-Output (Table ${data.params.tableId}): ${data.dataRows} rows`,
-        { rows: data.data, meta: data.params },
+        `BEA Input-Output (Table ${data.params.tableId}): showing ${data.data.length} of ${data.dataRows} rows`,
+        { rows: data.data, total: data.dataRows, meta: { ...data.params, returned: data.data.length, omitted: data.dataRows - data.data.length } },
       );
     },
   },
@@ -515,7 +518,7 @@ export const tools: Tool<any, any>[] = [
       if (!data.industries.length) return emptyResponse("No underlying GDP by industry data returned.");
       return tableResponse(
         `BEA Underlying GDP by Industry — Table ${data.tableId}: ${data.industries.length} industries`,
-        { rows: data.industries, meta: { tableId: data.tableId } },
+        { rows: data.industries, meta: { tableId: data.tableId, dataRows: data.dataRows, requestedYear: year } },
       );
     },
   },

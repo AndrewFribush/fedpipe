@@ -149,7 +149,12 @@ export async function searchTrials(opts: SearchTrialsOptions): Promise<PagedStud
     pageToken: opts.pageToken,
   });
 
-  return api.get<PagedStudies>("/studies", params);
+  const page = await api.get<PagedStudies>("/studies", params);
+  if (!Array.isArray(page?.studies) || (page.totalCount !== undefined &&
+    (!Number.isSafeInteger(page.totalCount) || page.totalCount < page.studies.length))) {
+    throw new Error("ClinicalTrials.gov: unexpected studies page");
+  }
+  return page;
 }
 
 /**

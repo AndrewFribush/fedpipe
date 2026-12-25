@@ -12,7 +12,7 @@ import {
   getActiveAlerts,
   getAlert,
   getAlertTypes,
-  getStationsNear,
+  getStationsNearPage,
   getLatestObservation,
   getGlossary,
 } from "./sdk.js";
@@ -123,12 +123,14 @@ export const tools: Tool<any, any>[] = [
         severity: args.severity,
         urgency: args.urgency,
       });
-      if (!alerts.length) return emptyResponse("No active alerts match the filter.");
       const filterDesc = args.area ? `area=${args.area}` : args.zone ? `zone=${args.zone}` : args.point ? `point=${args.point}` : "all areas";
-      const shown = alerts.slice(0, args.limit);
+      const returned = Math.min(alerts.length, args.limit);
+      const meta = { area: args.area, zone: args.zone, point: args.point, status: args.status,
+        severity: args.severity, urgency: args.urgency, messageType: args.message_type, limit: args.limit, returned };
+      if (!alerts.length) return emptyResponse(`No active alerts match the filter (${filterDesc}).`, meta);
       return listResponse(
-        `${alerts.length} active alert(s) — ${filterDesc}${shown.length < alerts.length ? `, showing ${shown.length}` : ""}`,
-        { items: shown, total: alerts.length },
+        `${alerts.length} active alert(s) for ${filterDesc}, showing ${returned}`,
+        { items: alerts, maxItems: args.limit, total: alerts.length, meta },
       );
     },
   },
@@ -170,9 +172,13 @@ export const tools: Tool<any, any>[] = [
       limit: z.number().int().min(1).max(500).default(10).describe("Max stations to return"),
     }),
     execute: async ({ lat, lon, limit }) => {
-      const stations = await getStationsNear({ lat, lon, limit });
-      if (!stations.length) return emptyResponse(`No NWS stations found near ${lat},${lon}.`);
-      return listResponse(`${stations.length} stations near ${lat},${lon}`, { items: stations });
+      const { stations, ...coverage } = await getStationsNearPage({ lat, lon, limit });
+      const meta = { ...coverage, lat, lon, limit, returned: stations.length, coordinateUnit: "decimal degrees", elevationUnit: "meters" };
+      const scope = `near ${lat},${lon}`;
+      if (!stations.length && !coverage.partial) return emptyResponse(`No NWS stations found ${scope}.`, meta);
+      const partial = coverage.stoppedAtPageLimit ? `, stopped after ${coverage.pagesFetched} source pages`
+        : coverage.partial ? `, limited to ${limit} stations` : "";
+      return listResponse(`${stations.length} stations ${scope}${partial}`, { items: stations, meta });
     },
   },
 

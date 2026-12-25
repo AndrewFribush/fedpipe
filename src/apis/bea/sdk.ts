@@ -18,6 +18,7 @@
 import { createClient } from "../../shared/client.js";
 import type {
   BeaDataRow,
+  BeaMeasurement,
   BeaRawResponse,
   BeaNationalGdpResult,
   BeaStateGdpResult,
@@ -129,17 +130,20 @@ function getBeaResults(raw: unknown): Record<string, unknown> {
 function extractData(raw: unknown): BeaDataRow[] {
   const results = getBeaResults(raw);
 
-  if (results.Data != null) return asArray<BeaDataRow>(results.Data);
+  const blocks = results.Data != null ? [results] : Object.entries(results)
+    .filter(([key]) => /^\d+$/.test(key)).map(([, block]) => block as Record<string, unknown>);
 
-  // Industry datasets nest under a numeric key: Results["0"].Data
-  for (const key of Object.keys(results)) {
-    if (/^\d+$/.test(key)) {
-      const inner = results[key] as Record<string, unknown> | undefined;
-      if (inner?.Data != null) return asArray<BeaDataRow>(inner.Data);
-    }
+  if (!blocks.length || blocks.some(block => !block || block.Data == null ||
+    typeof block.Data !== "object")) {
+    throw new Error("BEA: unexpected data response without Data");
   }
-
-  return [];
+  return blocks.flatMap(block => asArray<BeaDataRow>(block.Data).map(row => {
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
+      throw new Error("BEA: unexpected data row");
+    }
+    const tableId = row.TableID ?? block.TableID;
+    return tableId == null ? row : { ...row, TableID: tableId };
+  }));
 }
 
 function extractNotes(raw: unknown): string[] {
@@ -160,80 +164,104 @@ function extractNotes(raw: unknown): string[] {
 }
 
 /** Parse BEA numeric values, handling special markers like (NA), (D), (NM). */
-function parseValue(val: string | undefined): number | null {
-  if (!val || val === "(NA)" || val === "(D)" || val === "(NM)" || val === "") return null;
-  const num = parseFloat(val.replace(/,/g, ""));
-  return Number.isNaN(num) ? null : num;
+function parseValue(val: string | number | undefined): number | null {
+  const numeric = String(val ?? "").trim().replace(/,/g, "");
+  if (!numeric) return null;
+  const value = Number(numeric);
+  return Number.isFinite(value) ? value : null;
 }
 
-/** Group NIPA/FixedAssets rows by SeriesCode to keep distinct series separate. */
-function groupBySeries(data: BeaDataRow[], maxSeries = 20, maxObs = 10) {
-  const byKey = new Map<string, { desc: string; obs: { period: string; value: string }[] }>();
-  for (const row of data.slice(0, 500)) {
+function measurement(row: BeaDataRow): BeaMeasurement {
+  const scale = String(row.UNIT_MULT ?? "").trim();
+  const unitMultiplier = /^-?\d+$/.test(scale) && Number.isSafeInteger(Number(scale)) ? Number(scale) : undefined;
+  const unit = [row.CL_UNIT, row.METRIC_NAME, row.MetricName, row.Unit, row.UnitOfMeasure]
+    .find((value): value is string => typeof value === "string" && !!value.trim());
+  return { value: parseValue(row.DataValue), unit: unit?.trim(), unitMultiplier };
+}
+
+/** Group NIPA/FixedAssets observations by SeriesCode. */
+function groupBySeries(data: BeaDataRow[]) {
+  const byKey = new Map<string, BeaNationalGdpResult["series"][number]>();
+  for (const row of data) {
     const key = String(row.SeriesCode ?? row.LineDescription ?? "?");
-    const desc = String(row.LineDescription ?? row.SeriesCode ?? "?");
-    const period = String(row.TimePeriod ?? "?");
-    const value = String(row.DataValue ?? "?");
-    if (!byKey.has(key)) byKey.set(key, { desc, obs: [] });
-    byKey.get(key)!.obs.push({ period, value });
+    if (!byKey.has(key)) {
+      byKey.set(key, { description: row.LineDescription ?? key, observations: [] });
+    }
+    byKey.get(key)!.observations.push({ period: row.TimePeriod ?? "?", ...measurement(row) });
   }
-  return Array.from(byKey.values()).slice(0, maxSeries).map(({ desc, obs }) => ({
-    description: desc,
-    observations: obs.slice(0, maxObs).map(v => ({
-      period: v.period,
-      value: parseValue(v.value),
-    })),
+  return [...byKey.values()];
+}
+
+const scales: Record<number, string> = { 3: "thousands", 6: "millions", 9: "billions", 12: "trillions" };
+const incomeLines: Record<string, string> = { 1: "Personal income", 2: "Population", 3: "Per capita personal income" };
+
+function regionalValue(row: BeaDataRow, tableName: string, selectedLine: string) {
+  const reading = measurement(row);
+  const lineCode = row.Code?.split("-").at(-1) ?? selectedLine;
+  const summaryTable = /^(SA|CA)INC1$/i.test(tableName);
+  const measure = row.LineDescription ?? (summaryTable ? incomeLines[lineCode] : undefined);
+  let unit = reading.unit?.toLowerCase();
+  if (summaryTable && lineCode === "2" && unit && /^(number(?: of persons)?|persons)$/i.test(unit)) unit = "persons";
+  if (summaryTable && lineCode === "3" && unit === "dollars") unit = "dollars per person";
+  const scale = reading.unitMultiplier;
+  const alreadyScaled = unit && /^(thousands?|millions?|billions?|trillions?)\b/.test(unit);
+  if (unit && scale !== undefined && scale !== 0 && !alreadyScaled) {
+    unit = scales[scale] ? `${scales[scale]} of ${unit}` : `${unit} (10^${scale})`;
+  }
+  return { ...reading, unit, lineCode, measure };
+}
+
+function regionalRows(data: BeaDataRow[], tableName: string, lineCode: string) {
+  return data.map(row => ({
+    name: row.GeoName ?? row.GeoFips ?? "?",
+    geoFips: row.GeoFips,
+    year: row.TimePeriod ?? "",
+    ...regionalValue(row, tableName, lineCode),
   }));
 }
 
-/** Group Regional rows by GeoName, return latest year sorted descending. */
-function groupByGeoLatest(data: BeaDataRow[], limit = 55) {
-  const byGeo = new Map<string, { year: string; value: string }[]>();
-  for (const row of data) {
-    const name = String(row.GeoName ?? "?");
-    const yr = String(row.TimePeriod ?? "?");
-    const value = String(row.DataValue ?? "?");
-    if (!byGeo.has(name)) byGeo.set(name, []);
-    byGeo.get(name)!.push({ year: yr, value });
-  }
+function regionalCoverage(rows: ReturnType<typeof regionalRows>, included: typeof rows, requestedYear: string) {
+  const units = new Set(included.map(row => row.unit ?? "unknown"));
+  const measures = new Set(included.map(row => row.measure));
+  return {
+    requestedYear,
+    periods: [...new Set(rows.map(row => row.year).filter(Boolean))].sort(),
+    unit: units.size > 1 ? "varies by row" : [...units][0] ?? "unknown",
+    measure: measures.size === 1 ? [...measures][0] : undefined,
+    missingValues: included.filter(row => row.value === null).length,
+    sourceRows: rows.length,
+    previousPeriodRowsOmitted: rows.length - included.length,
+  };
+}
 
-  const latestYear = data.reduce((max, r) => {
-    const yr = String(r.TimePeriod ?? "");
-    return yr > max ? yr : max;
-  }, "");
+function latestRegionalRows(rows: ReturnType<typeof regionalRows>) {
+  const year = rows.reduce((latest, row) => row.year > latest ? row.year : latest, "");
+  const latest = rows.filter(row => row.year === year);
+  const comparable = new Set(latest.map(row => `${row.lineCode}:${row.unit}:${row.unitMultiplier}`)).size === 1;
+  const ranked = latest.filter((row): row is typeof row & { value: number } => row.value !== null);
+  if (comparable) ranked.sort((a, b) => b.value - a.value);
+  return { year, latest, ranked };
+}
 
-  const rows = Array.from(byGeo.entries())
-    .map(([name, values]) => {
-      const latest = values.find(v => v.year === latestYear);
-      return { name, value: parseValue(latest?.value) ?? 0 };
-    })
-    .filter(r => r.value > 0)
-    .sort((a, b) => b.value - a.value);
-
-  return { latestYear, rows: rows.slice(0, limit), byGeo };
+function gdpMillions(row: BeaMeasurement): number | null {
+  if (row.value === null || row.unitMultiplier === undefined ||
+    !row.unit?.match(/\b(dollars|usd)\b/i) || /\bper\b/i.test(row.unit)) return null;
+  const millions = row.value * 10 ** (row.unitMultiplier - 6);
+  return Number.isFinite(millions) ? millions : null;
 }
 
 /** Group rows by TimeSeriesId (ITA, IIP, IntlServTrade). */
 function groupByTimeSeries<T extends Record<string, unknown>>(
   data: BeaDataRow[],
   extractMeta: (row: BeaDataRow) => T,
-  maxSeries = 25,
-  maxObs = 15,
 ) {
-  const byKey = new Map<string, { meta: T; obs: { period: string; value: string }[] }>();
-  for (const row of data.slice(0, 500)) {
-    const key = String(row.TimeSeriesId ?? "?");
-    if (!byKey.has(key)) byKey.set(key, { meta: extractMeta(row), obs: [] });
-    byKey.get(key)!.obs.push({
-      period: String(row.TimePeriod ?? "?"),
-      value: String(row.DataValue ?? ""),
-    });
+  const byKey = new Map<string, { meta: T; observations: (BeaMeasurement & { period: string })[] }>();
+  for (const row of data) {
+    const key = String(row.TimeSeriesId ?? row.TimeSeriesID ?? JSON.stringify(extractMeta(row)));
+    if (!byKey.has(key)) byKey.set(key, { meta: extractMeta(row), observations: [] });
+    byKey.get(key)!.observations.push({ period: row.TimePeriod ?? "?", ...measurement(row) });
   }
-
-  return Array.from(byKey.values()).slice(0, maxSeries).map(({ meta, obs }) => ({
-    ...meta,
-    observations: obs.slice(0, maxObs).map(o => ({ period: o.period, value: parseValue(o.value) })),
-  }));
+  return [...byKey.values()].map(({ meta, observations }) => ({ ...meta, observations }));
 }
 
 /** Normalize BEA fields that may be a single object or an array. */
@@ -327,7 +355,7 @@ export async function getNationalGdp(opts: {
     table: tableName,
     frequency,
     dataRows: data.length,
-    series: groupBySeries(data, 20, 8),
+    series: groupBySeries(data),
   };
 }
 
@@ -356,29 +384,21 @@ export async function getGdpByState(opts: {
     Year: year,
   });
 
-  const data = extractData(raw);
-  if (!data.length) return { unit: "millions of current dollars", states: [] };
+  const rows = regionalRows(extractData(raw), tableName, lineCode);
 
-  // All states — latest period sorted by GDP
-  if (!geoFips || geoFips === "STATE") {
-    const { latestYear, rows } = groupByGeoLatest(data);
-    return {
-      year: latestYear,
-      unit: "millions of current dollars",
-      states: rows.map(r => ({ name: r.name, gdpMillions: r.value })),
-    };
+  if (!geoFips || geoFips.toUpperCase() === "STATE" || !rows.length) {
+    const { year: latestYear, latest, ranked } = latestRegionalRows(rows);
+    const states = ranked.map(({ year: _period, ...row }) => ({ ...row, gdpMillions: gdpMillions(row) }));
+    return { year: latestYear, states, ...regionalCoverage(rows, latest, year) };
   }
 
-  // Single state/geo — time series
-  const { byGeo } = groupByGeoLatest(data);
-  return {
-    geoFips,
-    unit: "millions of current dollars",
-    series: Array.from(byGeo.entries()).map(([name, values]) => ({
-      name,
-      observations: values.map(v => ({ year: v.year, gdpMillions: parseValue(v.value) })),
-    })),
-  };
+  const groups = new Map<string, NonNullable<BeaStateGdpResult["series"]>[number]>();
+  for (const { name, geoFips: rowFips, ...row } of rows) {
+    const key = rowFips ?? name;
+    if (!groups.has(key)) groups.set(key, { name, geoFips: rowFips, observations: [] });
+    groups.get(key)!.observations.push({ ...row, gdpMillions: gdpMillions(row) });
+  }
+  return { geoFips, series: [...groups.values()], ...regionalCoverage(rows, rows, year) };
 }
 
 /** Get personal income data by state from BEA Regional dataset. */
@@ -406,13 +426,14 @@ export async function getPersonalIncome(opts: {
     Year: year,
   });
 
-  const data = extractData(raw);
-  const unitLabel = tableName === "SAINC3" ? "per capita" : "(thousands)";
-
-  if (!data.length) return { table: tableName, year: "", unit: unitLabel, states: [] };
-
-  const { latestYear, rows } = groupByGeoLatest(data);
-  return { table: tableName, year: latestYear, unit: unitLabel, states: rows.map(r => ({ name: r.name, value: r.value })) };
+  const rows = regionalRows(extractData(raw), tableName, lineCode);
+  const { year: latestYear, latest, ranked } = latestRegionalRows(rows);
+  return {
+    table: tableName,
+    year: latestYear,
+    states: ranked.map(({ year: _period, ...row }) => row),
+    ...regionalCoverage(rows, latest, year),
+  };
 }
 
 /** Get GDP contribution by industry from BEA GDPbyIndustry dataset. */
@@ -447,31 +468,26 @@ export async function getGdpByIndustry(opts: {
 
   return {
     tableId,
+    dataRows: data.length,
     industries: groupByIndustry(data),
   };
 }
 
-/** Helper to group industry dataset rows by description. */
-function groupByIndustry(data: BeaDataRow[], maxIndustries = 25, maxObs = 5) {
-  const byIndustry = new Map<string, { period: string; value: string }[]>();
-  for (const row of data.slice(0, 500)) {
-    const desc = String(row.IndustrYDescription ?? row.InduDesc ?? row.Industry ?? "?");
-    // BEA sets Quarter=Year for annual data. Only use Quarter if it differs from Year.
-    const yr = String(row.Year ?? "?");
-    const qtr = String(row.Quarter ?? "");
-    const period = (qtr && qtr !== yr) ? `${yr}Q${qtr}` : yr;
-    const value = String(row.DataValue ?? "?");
-    if (!byIndustry.has(desc)) byIndustry.set(desc, []);
-    byIndustry.get(desc)!.push({ period, value });
+/** Group observations by industry and source table. */
+function groupByIndustry(data: BeaDataRow[]) {
+  const byIndustry = new Map<string, BeaIndustryGdpResult["industries"][number]>();
+  for (const row of data) {
+    const industryCode = row.Industry;
+    const industry = row.IndustrYDescription ?? row.InduDesc ?? industryCode ?? "?";
+    const table = row.TableID == null ? undefined : String(row.TableID);
+    const key = JSON.stringify([table, industryCode ?? industry]);
+    const year = row.Year ?? "?";
+    const quarter = row.Quarter;
+    const period = quarter && quarter !== year ? `${year}Q${quarter}` : year;
+    if (!byIndustry.has(key)) byIndustry.set(key, { industry, industryCode, table, observations: [] });
+    byIndustry.get(key)!.observations.push({ period, ...measurement(row) });
   }
-
-  return Array.from(byIndustry.entries()).slice(0, maxIndustries).map(([desc, values]) => ({
-    industry: desc,
-    observations: values.slice(0, maxObs).map(v => ({
-      period: v.period,
-      value: parseValue(v.value),
-    })),
-  }));
+  return [...byIndustry.values()];
 }
 
 // ─── Additional Datasets ───────────────────────────────────────────────────────
@@ -721,6 +737,7 @@ export async function getUnderlyingGdpByIndustry(opts: {
 
   return {
     tableId,
+    dataRows: data.length,
     industries: groupByIndustry(data),
   };
 }

@@ -7,14 +7,22 @@
 import { z } from "zod";
 import type { Tool } from "fastmcp";
 import {
-  getRecalls, getRecallByCampaign,
-  getComplaints, getComplaintByOdi,
+  searchVehicleRecalls, getRecallByCampaign,
+  searchVehicleComplaints, getComplaintByOdi,
   getProductModelYears, getProductMakes, getProductModels,
   decodeVin, getModelsForMake,
   getSafetyRatingVehicles, getSafetyRatingDetail,
   getCarSeatStations,
 } from "./sdk.js";
 import { tableResponse, listResponse, recordResponse, emptyResponse } from "../../shared/response.js";
+
+function pageInfo(total: number, offset: number, limit: number) {
+  return {
+    offset, limit, total,
+    returned: Math.max(0, Math.min(limit, total - offset)),
+    nextOffset: offset + limit < total ? offset + limit : undefined,
+  };
+}
 
 export const tools: Tool<any, any>[] = [
   // ── Recalls ──────────────────────────────────────────────────────
@@ -32,18 +40,21 @@ export const tools: Tool<any, any>[] = [
       model_year: z.number().int().describe("Model year: 2020, 2023, 2024"),
     }),
     execute: async ({ make, model, model_year }) => {
-      const data = await getRecalls({ make, model, modelYear: model_year });
-      if (!data.length) return emptyResponse(`No recalls found for ${model_year} ${make} ${model}.`);
+      const { records: data, resolvedVehicle } = await searchVehicleRecalls({ make, model, modelYear: model_year });
+      const scope = `${resolvedVehicle.modelYear} ${resolvedVehicle.make} ${resolvedVehicle.model}`;
+      const meta = { resolvedVehicle, textLimits: { summary: 300, consequence: 200, remedy: 200 } };
+      if (!data.length) return emptyResponse(`No recalls found for ${scope}.`, meta);
       return listResponse(
-        `NHTSA recalls: ${data.length} for ${model_year} ${make} ${model}`,
+        `NHTSA recalls: ${data.length} for ${scope}`,
         {
           total: data.length,
+          meta,
           items: data.map(r => ({
             campaignNumber: r.NHTSACampaignNumber, manufacturer: r.Manufacturer,
             component: r.Component, summary: r.Summary?.substring(0, 300),
             consequence: r.Consequence?.substring(0, 200),
             remedy: r.Remedy?.substring(0, 200),
-            reportDate: r.ReportReceivedDate, parkIt: r.parkIt,
+            reportDate: r.ReportReceivedDate, parkIt: r.parkIt, parkOutSide: r.parkOutSide,
           })),
         },
       );
@@ -72,7 +83,7 @@ export const tools: Tool<any, any>[] = [
             make: r.Make, model: r.Model, modelYear: r.ModelYear,
             component: r.Component, summary: r.Summary,
             consequence: r.Consequence, remedy: r.Remedy,
-            reportDate: r.ReportReceivedDate, parkIt: r.parkIt,
+            reportDate: r.ReportReceivedDate, parkIt: r.parkIt, parkOutSide: r.parkOutSide,
           })),
         },
       );
@@ -92,15 +103,20 @@ export const tools: Tool<any, any>[] = [
       make: z.string().describe("Vehicle make: 'toyota', 'ford', 'tesla'"),
       model: z.string().describe("Vehicle model: 'camry', 'f-150', 'model 3'"),
       model_year: z.number().int().describe("Model year"),
+      offset: z.number().int().nonnegative().optional().describe("Zero-based offset. Follow meta.nextOffset for the next 30 complaints."),
     }),
-    execute: async ({ make, model, model_year }) => {
-      const data = await getComplaints({ make, model, modelYear: model_year });
-      if (!data.length) return emptyResponse(`No complaints found for ${model_year} ${make} ${model}.`);
+    execute: async ({ make, model, model_year, offset = 0 }) => {
+      const { records: data, resolvedVehicle } = await searchVehicleComplaints({ make, model, modelYear: model_year });
+      const scope = `${resolvedVehicle.modelYear} ${resolvedVehicle.make} ${resolvedVehicle.model}`;
+      const page = pageInfo(data.length, offset, 30);
+      const meta = { ...page, resolvedVehicle, summaryCharacterLimit: 300 };
+      if (!data.length) return emptyResponse(`No complaints found for ${scope}.`, meta);
+      if (!page.returned) return emptyResponse(`No complaints at offset ${offset} of ${data.length} for ${scope}.`, meta);
       return listResponse(
-        `NHTSA complaints: ${data.length} for ${model_year} ${make} ${model}`,
+        `NHTSA complaints for ${scope}: showing ${page.returned} of ${data.length} at offset ${offset}`,
         {
-          total: data.length,
-          items: data.slice(0, 30).map(c => ({
+          total: data.length, maxItems: page.limit, meta,
+          items: data.slice(offset, offset + page.limit + 1).map(c => ({
             odiNumber: c.odiNumber, dateOfIncident: c.dateOfIncident, dateFiled: c.dateComplaintFiled,
             crash: c.crash, fire: c.fire, injuries: c.numberOfInjuries, deaths: c.numberOfDeaths,
             components: c.components, summary: c.summary?.substring(0, 300),
@@ -301,15 +317,20 @@ export const tools: Tool<any, any>[] = [
       lat: z.number().optional().describe("Latitude for geo search"),
       long: z.number().optional().describe("Longitude for geo search"),
       miles: z.number().optional().describe("Search radius in miles (default 25, used with lat/long)"),
+      offset: z.number().int().nonnegative().optional().describe("Zero-based offset. Follow meta.nextOffset for the next 50 stations."),
     }),
-    execute: async ({ zip, state, lat, long: lng, miles }) => {
+    execute: async ({ zip, state, lat, long: lng, miles, offset = 0 }) => {
       const data = await getCarSeatStations({ zip, state, lat, long: lng, miles });
-      if (!data.length) return emptyResponse("No car seat inspection stations found for this location.");
+      const page = pageInfo(data.length, offset, 50);
+      const location = zip ? { zip } : state ? { state } : { lat, long: lng, radiusMiles: miles ?? 25 };
+      const meta = { ...page, location };
+      if (!data.length) return emptyResponse("No car seat inspection stations found for this location.", meta);
+      if (!page.returned) return emptyResponse(`No car seat inspection stations at offset ${offset} of ${data.length}.`, meta);
       return listResponse(
-        `Car seat inspection stations: ${data.length} found`,
+        `Car seat inspection stations: showing ${page.returned} of ${data.length} at offset ${offset}`,
         {
-          total: data.length,
-          items: data.slice(0, 50).map(s => ({
+          total: data.length, maxItems: page.limit, meta,
+          items: data.slice(offset, offset + page.limit + 1).map(s => ({
             name: s.Organization, address: [s.AddressLine1, s.AddressLine2].filter(Boolean).join(", "),
             city: s.City, state: s.State, zip: s.Zip, phone: s.Phone1 ?? null, email: s.Email ?? null,
             contact: [s.ContactFirstName, s.ContactLastName].filter(Boolean).join(" ") || null,

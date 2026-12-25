@@ -112,7 +112,11 @@ function toRow(r: any): PlanRow {
   const pension = (r.pension_code ?? "").trim();
   const welfare = (r.welfare_code ?? "").trim();
   const planType = pension && pension !== "0" ? "pension" : welfare && welfare !== "0" ? "welfare" : "DFE/other";
-  const num = (v: unknown) => { const n = Number(v); return Number.isFinite(n) && String(v).trim() !== "" ? n : null; };
+  const count = (value: unknown) => {
+    const raw = String(value ?? "").trim();
+    const parsed = Number(raw);
+    return /^\d+$/.test(raw) && Number.isSafeInteger(parsed) ? parsed : null;
+  };
   return {
     ackId: r.ack_id,
     planYear: (r.tax_period ?? "").slice(0, 4),
@@ -124,8 +128,8 @@ function toRow(r: any): PlanRow {
     location: [r.city, r.state].filter(Boolean).join(", ") || null,
     businessCode: r.business_code || null,
     planType,
-    activeParticipants: num(r.active_participants),
-    totalParticipants: num(r.total_participants),
+    activeParticipants: count(r.active_participants),
+    totalParticipants: count(r.total_participants),
   };
 }
 

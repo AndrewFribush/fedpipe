@@ -36,6 +36,14 @@ interface NhtsaResponse<T> { Count?: number; count?: number; Message?: string; m
 /** Extract results from either `results` or `Results` field. */
 function extractResults<T>(res: NhtsaResponse<T>): T[] { return res?.results ?? res?.Results ?? []; }
 
+function requireVehicleResults<T>(res: NhtsaResponse<T>): T[] {
+  const results = res?.results ?? res?.Results;
+  if (!Array.isArray(results) || (!results.length && (res.count ?? res.Count ?? 0) > 0)) {
+    throw new Error("NHTSA: unexpected response without vehicle records");
+  }
+  return results;
+}
+
 /** Recall record. */
 export interface Recall {
   Manufacturer?: string;
@@ -126,65 +134,75 @@ export interface ProductItem {
 // RECALLS
 // ═══════════════════════════════════════════════════════════════════════
 
-/**
- * Search vehicle recalls by make, model, and model year.
- * All three parameters are required by the NHTSA API.
- *
- * Example:
- *   await getRecalls({ make: "tesla", model: "model 3", modelYear: 2024 });
- */
-/**
- * NHTSA's by-vehicle endpoints 400 unless the model string exactly matches
- * the registry (e.g. "CYBERTRUCK (ALL VARIANTS)", not "Cybertruck"). Run the
- * query as given; on failure or empty, resolve the model against the official
- * model list for that make/year and retry with the registry spelling.
- */
-async function withModelResolution<T>(
-  opts: { make: string; model: string; modelYear: number },
-  issueType: "r" | "c",
-  query: (model: string) => Promise<T[]>,
-): Promise<T[]> {
-  if (!opts.model?.trim()) {
-    throw new Error("model is required — use nhtsa_models to list models for a make/year.");
-  }
-  try {
-    const out = await query(opts.model);
-    if (out.length > 0) return out;
-  } catch {
-    // fall through to resolution
-  }
-  let models: ProductItem[];
-  try {
-    models = await getProductModels({ modelYear: opts.modelYear, make: opts.make, issueType });
-  } catch {
-    return query(opts.model); // resolution unavailable — surface the original behavior
-  }
-  const names = [...new Set(models.map(m => m.model).filter(Boolean))] as string[];
-  const want = opts.model.toUpperCase();
-  const match = names.find(n => n.toUpperCase() === want)
-    ?? names.find(n => n.toUpperCase().startsWith(want))
-    ?? names.find(n => n.toUpperCase().includes(want));
-  if (!match) {
-    throw new Error(
-      `No ${opts.modelYear} ${opts.make} model matches "${opts.model}". ` +
-      (names.length ? `Registered models: ${names.join(", ")}` : `No models registered for that make/year — check both with nhtsa_makes / nhtsa_models.`),
-    );
-  }
-  if (match.toUpperCase() === want) return []; // exact name, genuinely no records
-  return query(match);
-}
-
-export async function getRecalls(opts: {
+interface VehicleQuery {
   make: string;
   model: string;
   modelYear: number;
-}): Promise<Recall[]> {
+}
+
+interface VehicleSearch<T> {
+  records: T[];
+  resolvedVehicle: VehicleQuery;
+}
+
+/** Look up registry spelling for an empty reply or a rejected vehicle query. */
+async function withModelResolution<T>(
+  opts: VehicleQuery,
+  issueType: "r" | "c",
+  query: (model: string) => Promise<T[]>,
+): Promise<VehicleSearch<T>> {
+  const model = opts.model.trim();
+  if (!model) throw new Error("model is required. Use nhtsa_models to list models for a make/year.");
+  let rejected: Error | undefined;
+  try {
+    const records = await query(model);
+    if (records.length) return { records, resolvedVehicle: { ...opts, model } };
+  } catch (error) {
+    // Only a rejected vehicle filter can be corrected by resolving the model.
+    if (!(error instanceof Error) || !/^nhtsa: HTTP 400(?:$| )/.test(error.message)) throw error;
+    rejected = error;
+  }
+
+  const models = await getProductModels({ modelYear: opts.modelYear, make: opts.make, issueType });
+  const byModel = new Map<string, ProductItem>();
+  for (const candidate of models) {
+    if (candidate.model?.trim()) byModel.set(candidate.model.trim().toUpperCase(), candidate);
+  }
+  const want = model.toUpperCase();
+  const exact = byModel.get(want);
+  const tokens = (value: string) => value.split(/[^A-Z0-9]+/).filter(Boolean).join(" ");
+  const candidates = [...byModel.entries()].filter(([name]) =>
+    ` ${tokens(name)} `.includes(` ${tokens(want)} `));
+  if (!exact && candidates.length > 1) {
+    const names = candidates.map(([, candidate]) => candidate.model).sort();
+    throw new Error(`Ambiguous ${opts.modelYear} ${opts.make} model "${model}". Select one: ${names.join(", ")}.`);
+  }
+  const match = exact ?? candidates[0]?.[1];
+  if (!match?.model) {
+    if (rejected) throw rejected;
+    if (!byModel.size) return { records: [], resolvedVehicle: { ...opts, model } };
+    throw new Error(`No ${opts.modelYear} ${opts.make} model matches "${model}". Registered models: ${[...byModel.keys()].sort().join(", ")}.`);
+  }
+
+  const resolvedVehicle = { ...opts, make: match.make ?? opts.make, model: match.model };
+  if (exact && !rejected) return { records: [], resolvedVehicle };
+  if (rejected && match.model === model) throw rejected;
+  return { records: await query(match.model), resolvedVehicle };
+}
+
+/** Search vehicle recalls and identify the make, model and model year used. */
+export async function searchVehicleRecalls(opts: VehicleQuery): Promise<VehicleSearch<Recall>> {
   return withModelResolution(opts, "r", async model => {
     const res = await api.get<NhtsaResponse<Recall>>("/recalls/recallsByVehicle", {
       make: opts.make, model, modelYear: String(opts.modelYear),
     });
-    return extractResults(res);
+    return requireVehicleResults(res);
   });
+}
+
+/** Search vehicle recalls by make, model and model year. */
+export async function getRecalls(opts: VehicleQuery): Promise<Recall[]> {
+  return (await searchVehicleRecalls(opts)).records;
 }
 
 /**
@@ -195,31 +213,26 @@ export async function getRecalls(opts: {
  */
 export async function getRecallByCampaign(campaignNumber: string): Promise<Recall[]> {
   const res = await api.get<NhtsaResponse<Recall>>("/recalls/campaignNumber", { campaignNumber });
-  return extractResults(res);
+  return requireVehicleResults(res);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
 // COMPLAINTS
 // ═══════════════════════════════════════════════════════════════════════
 
-/**
- * Search vehicle complaints by make, model, and model year.
- * All three parameters are required by the NHTSA API.
- *
- * Example:
- *   await getComplaints({ make: "tesla", model: "model 3", modelYear: 2023 });
- */
-export async function getComplaints(opts: {
-  make: string;
-  model: string;
-  modelYear: number;
-}): Promise<Complaint[]> {
+/** Search vehicle complaints and identify the make, model and model year used. */
+export async function searchVehicleComplaints(opts: VehicleQuery): Promise<VehicleSearch<Complaint>> {
   return withModelResolution(opts, "c", async model => {
     const res = await api.get<NhtsaResponse<Complaint>>("/complaints/complaintsByVehicle", {
       make: opts.make, model, modelYear: String(opts.modelYear),
     });
-    return extractResults(res);
+    return requireVehicleResults(res);
   });
+}
+
+/** Search vehicle complaints by make, model and model year. */
+export async function getComplaints(opts: VehicleQuery): Promise<Complaint[]> {
+  return (await searchVehicleComplaints(opts)).records;
 }
 
 /**

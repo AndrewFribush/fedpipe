@@ -11,9 +11,12 @@ export interface BeaDataRow {
   LineDescription?: string;
   SeriesCode?: string;
   TimePeriod?: string;
-  DataValue?: string;
+  DataValue?: string | number;
   GeoName?: string;
   GeoFips?: string;
+  Code?: string;
+  CL_UNIT?: string;
+  UNIT_MULT?: string | number;
   InduDesc?: string;
   IndustrYDescription?: string;  // BEA's actual field name (capital Y) for GDPbyIndustry
   Industry?: string;
@@ -38,35 +41,60 @@ export interface BeaRawResponse {
 
 // ─── SDK Result Types ────────────────────────────────────────────────
 
+export interface BeaMeasurement {
+  value: number | null;
+  unit?: string;
+  unitMultiplier?: number;
+}
+
+export interface BeaRegionalValue extends BeaMeasurement {
+  measure?: string;
+  lineCode?: string;
+}
+
+interface BeaRegionalCoverage {
+  unit: string;
+  requestedYear: string;
+  periods: string[];
+  missingValues: number;
+  sourceRows: number;
+  previousPeriodRowsOmitted: number;
+  measure?: string;
+}
+
 /** Result from NIPA / NIUnderlyingDetail / FixedAssets (table-based national data). */
 export interface BeaNationalGdpResult {
   table: string;
   frequency: string;
   dataRows: number;
-  series: { description: string; observations: { period: string; value: number | null }[] }[];
+  series: { description: string; observations: (BeaMeasurement & { period: string })[] }[];
 }
 
 /** Result from Regional dataset when requesting all states. */
-export interface BeaStateGdpResult {
+export interface BeaStateGdpResult extends BeaRegionalCoverage {
   year?: string;
-  unit: string;
-  states?: { name: string; gdpMillions: number }[];
+  states?: (BeaRegionalValue & { name: string; geoFips?: string; gdpMillions: number | null })[];
   geoFips?: string;
-  series?: { name: string; observations: { year: string; gdpMillions: number | null }[] }[];
+  series?: { name: string; geoFips?: string; observations: (BeaRegionalValue & { year: string; gdpMillions: number | null })[] }[];
 }
 
 /** Result from Regional dataset for personal income tables. */
-export interface BeaPersonalIncomeResult {
+export interface BeaPersonalIncomeResult extends BeaRegionalCoverage {
   table: string;
   year: string;
-  unit: string;
-  states: { name: string; value: number }[];
+  states: (BeaRegionalValue & { name: string; geoFips?: string; value: number })[];
 }
 
 /** Result from GDPbyIndustry / UnderlyingGDPbyIndustry datasets. */
 export interface BeaIndustryGdpResult {
   tableId: string;
-  industries: { industry: string; observations: { period: string; value: number | null }[] }[];
+  dataRows: number;
+  industries: {
+    industry: string;
+    industryCode?: string;
+    table?: string;
+    observations: (BeaMeasurement & { period: string })[];
+  }[];
 }
 
 // ─── Meta-data Discovery Types ───────────────────────────────────────
@@ -112,7 +140,7 @@ export interface BeaItaResult {
     indicator: string;
     area: string;
     description: string;
-    observations: { period: string; value: number | null }[];
+    observations: (BeaMeasurement & { period: string })[];
   }[];
 }
 
@@ -123,7 +151,7 @@ export interface BeaIipResult {
     investmentType: string;
     component: string;
     description: string;
-    observations: { period: string; value: number | null }[];
+    observations: (BeaMeasurement & { period: string })[];
   }[];
 }
 
@@ -135,7 +163,7 @@ export interface BeaIntlServTradeResult {
     direction: string;
     area: string;
     description: string;
-    observations: { period: string; value: number | null }[];
+    observations: (BeaMeasurement & { period: string })[];
   }[];
 }
 

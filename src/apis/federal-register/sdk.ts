@@ -9,7 +9,7 @@
  * Docs: https://www.federalregister.gov/developers/documentation/api/v1
  */
 
-import { createClient } from "../../shared/client.js";
+import { createClient, type Params } from "../../shared/client.js";
 
 // ─── Client ──────────────────────────────────────────────────────────
 
@@ -37,6 +37,7 @@ export interface FRDocument {
   agencies?: { name?: string; raw_name?: string; id?: number }[];
   pdf_url?: string;
   citation?: string;
+  cfr_references?: { title: number | string; part: number | string }[];
 }
 
 /** Federal Register search result. */
@@ -44,6 +45,7 @@ export interface FRSearchResult {
   count: number;
   total_pages: number;
   results: FRDocument[];
+  page?: number;
 }
 
 /** Document on public inspection (approved but not yet officially published). */
@@ -80,6 +82,15 @@ export interface FRSuggestedSearch {
   search_conditions?: Record<string, unknown>;
 }
 
+async function getDocumentPage(params: Params): Promise<FRSearchResult> {
+  const result = await api.get<FRSearchResult>("/documents.json", params);
+  if (!Array.isArray(result?.results) || !Number.isSafeInteger(result.count) || result.count < result.results.length ||
+    !Number.isSafeInteger(result.total_pages) || result.total_pages < 0) {
+    throw new Error("Federal Register: unexpected document search response");
+  }
+  return { ...result, page: Number(params.page) };
+}
+
 // ─── Public API ──────────────────────────────────────────────────────
 
 /** Search for presidential executive orders. Filter by president, year, or keyword. */
@@ -90,7 +101,7 @@ export async function searchExecutiveOrders(opts: {
   per_page?: number;
   page?: number;
 } = {}): Promise<FRSearchResult> {
-  const params: Record<string, string | number | undefined> = {
+  const params: Params = {
     "conditions[type][]": "PRESDOCU",
     "conditions[presidential_document_type][]": "executive_order",
     "conditions[correction]": "0",
@@ -106,7 +117,7 @@ export async function searchExecutiveOrders(opts: {
     params["conditions[publication_date][lte]"] = `${opts.year}-12-31`;
   }
 
-  return api.get<FRSearchResult>("/documents.json", params);
+  return getDocumentPage(params);
 }
 
 /** Search all presidential documents: executive orders, memoranda, proclamations, etc. */
@@ -117,11 +128,13 @@ export async function searchPresidentialDocuments(opts: {
   start_date?: string;
   end_date?: string;
   per_page?: number;
+  page?: number;
 } = {}): Promise<FRSearchResult> {
-  const params: Record<string, string | number | undefined> = {
+  const params: Params = {
     "conditions[type][]": "PRESDOCU",
     "conditions[correction]": "0",
     per_page: opts.per_page ?? 20,
+    page: opts.page ?? 1,
     order: "newest",
   };
 
@@ -131,7 +144,7 @@ export async function searchPresidentialDocuments(opts: {
   if (opts.start_date) params["conditions[publication_date][gte]"] = opts.start_date;
   if (opts.end_date) params["conditions[publication_date][lte]"] = opts.end_date;
 
-  return api.get<FRSearchResult>("/documents.json", params);
+  return getDocumentPage(params);
 }
 
 /** Search for proposed rules, final rules, and agency notices. */
@@ -142,22 +155,24 @@ export async function searchRules(opts: {
   start_date?: string;
   end_date?: string;
   per_page?: number;
+  page?: number;
   significant?: boolean;
 } = {}): Promise<FRSearchResult> {
-  const params: Record<string, string | number | undefined> = {
+  const params: Params = {
+    "conditions[type][]": opts.doc_type || ["RULE", "PRORULE", "NOTICE"],
     "conditions[correction]": "0",
     per_page: opts.per_page ?? 20,
+    page: opts.page ?? 1,
     order: "newest",
   };
 
-  if (opts.doc_type) params["conditions[type][]"] = opts.doc_type;
   if (opts.keyword) params["conditions[term]"] = opts.keyword;
   if (opts.agency) params["conditions[agencies][]"] = opts.agency;
   if (opts.start_date) params["conditions[publication_date][gte]"] = opts.start_date;
   if (opts.end_date) params["conditions[publication_date][lte]"] = opts.end_date;
   if (opts.significant) params["conditions[significant]"] = "1";
 
-  return api.get<FRSearchResult>("/documents.json", params);
+  return getDocumentPage(params);
 }
 
 /**
@@ -166,8 +181,10 @@ export async function searchRules(opts: {
  * Example:
  *   const doc = await getDocumentDetail('2024-00001');
  */
-export async function getDocumentDetail(documentNumber: string): Promise<FRDocument> {
-  return api.get<FRDocument>(`/documents/${documentNumber}.json`);
+export async function getDocumentDetail(documentNumber: string, fields?: string[]): Promise<FRDocument> {
+  const doc = await api.get<FRDocument>(`/documents/${encodeURIComponent(documentNumber)}.json`, { "fields[]": fields });
+  if (typeof doc?.document_number !== "string") throw new Error("Federal Register: unexpected document detail response");
+  return doc;
 }
 
 /**
@@ -175,7 +192,9 @@ export async function getDocumentDetail(documentNumber: string): Promise<FRDocum
  * Returns agency names, short names, URLs, parent agencies, etc.
  */
 export async function listAgencies(): Promise<Array<{ name: string; short_name?: string; slug: string; url: string; parent_id?: number; id: number; [key: string]: unknown }>> {
-  return api.get("/agencies");
+  const agencies = await api.get<Awaited<ReturnType<typeof listAgencies>>>("/agencies");
+  if (!Array.isArray(agencies)) throw new Error("Federal Register: unexpected agency list response");
+  return agencies;
 }
 
 /**
