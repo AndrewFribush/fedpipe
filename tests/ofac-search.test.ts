@@ -3,7 +3,10 @@ import { clearCache, searchSdn } from "../src/apis/ofac/sdk.js";
 import { tools } from "../src/apis/ofac/tools.js";
 
 const getText = vi.hoisted(() => vi.fn());
-vi.mock("../src/shared/client.js", () => ({ createClient: () => ({ getText, clearCache() {} }) }));
+vi.mock("../src/shared/bulk.js", async original => ({
+  ...await original<typeof import("../src/shared/bulk.js")>(),
+  bulkDownload: async (url: string) => ({ buffer: Buffer.from(await getText(url)), lastModified: "" }),
+}));
 
 beforeEach(() => {
   clearCache();
@@ -40,4 +43,13 @@ it("labels incomplete screening when alias rows cannot join to the SDN export", 
   const tool = tools[0];
   const result = JSON.parse(await tool.execute(tool.parameters.parse({ name: "ZZZ" }), {} as never) as string);
   expect(result.summary).toMatch(/incomplete.*1 alias.*could not be linked/i);
+});
+
+it("accepts the end-of-file mark that closes the export, and refuses any other odd row", async () => {
+  const rows = '10,"ALPHA BETA, Gamma",individual,P1\n';
+  getText.mockImplementation(async (path: string) => path.endsWith("/ALT.CSV") ? '10,1,aka,"DELTA",\n\x1a\n' : rows + "\x1a\n");
+  expect(await searchSdn("delta")).toMatchObject({ total: 1, listSize: 1 });
+  clearCache();
+  getText.mockImplementation(async (path: string) => path.endsWith("/ALT.CSV") ? '10,1,aka,"DELTA",\n' : rows + "service unavailable\n");
+  await expect(searchSdn("delta")).rejects.toThrow("unexpected row");
 });
