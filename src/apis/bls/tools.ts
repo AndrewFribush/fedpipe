@@ -234,7 +234,8 @@ export const tools: Tool<any, any>[] = [
       if (!rows.length) return emptyResponse(`No QCEW data for area ${area}, ${scope}. County FIPS must be 5 digits; recent quarters publish ~5 months after they end.`);
       return tableResponse(
         `QCEW ${area} ${scope}: showing ${rows.length} of ${total} matching rows by employment (jobs), highest first. Industry and ownership totals can overlap.`,
-        { rows, total, columns: ["area_fips", "own_code", "industry_code", "qtrly_estabs", "employment", "total_wages", "avg_pay", "pay_basis", "oty_employment_pct_chg", "oty_avg_pay_pct_chg"] },
+        { rows, total, columns: ["area_fips", "own_code", "industry_code", "qtrly_estabs", "employment", "total_wages", "avg_pay", "pay_basis", "oty_employment_pct_chg", "oty_avg_pay_pct_chg", "lq_avg_pay"],
+          meta: { payLocationQuotientUnit: "dimensionless ratio" } },
       );
     },
   },

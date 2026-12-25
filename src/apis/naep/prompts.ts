@@ -10,7 +10,7 @@ export const prompts: InputPrompt<any, any>[] = [
     description: "Comprehensive U.S. education snapshot: NAEP scores, achievement levels, trends, and demographic gaps.",
     load: async () =>
       "Build a comprehensive education report card:\n\n" +
-      "1. Use naep_scores for 4th grade reading (NP, TOTAL, 2022) — current national average\n" +
+      "1. Use naep_scores for 4th grade reading (NP, TOTAL, year: Current) for the current national public average. Report the assessment year returned.\n" +
       "2. Use naep_achievement_levels for 4th grade reading — what % are below basic, proficient, etc.\n" +
       "3. Use naep_compare_years for 4th grade reading years 2022,2019,2017 — track COVID impact\n" +
       "4. Use naep_compare_groups for 4th grade reading by SDRACE — racial achievement gap\n" +
