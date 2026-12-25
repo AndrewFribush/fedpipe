@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { deflateRawSync } from "node:zlib";
+import { makeZip } from "./helpers/bulk-zip.js";
 import { csvRecords, unzipEntries } from "../src/shared/bulk.js";
 
 describe("csvRecords", () => {
@@ -32,45 +32,6 @@ describe("csvRecords", () => {
   });
 });
 
-// Build a minimal ZIP (one or more stored/deflate entries) with a valid
-// central directory + EOCD, to exercise unzipEntries without a fixture file.
-function makeZip(files: { name: string; data: Buffer; deflate?: boolean }[]): Buffer {
-  const locals: Buffer[] = [];
-  const centrals: Buffer[] = [];
-  let offset = 0;
-  for (const f of files) {
-    const name = Buffer.from(f.name, "utf8");
-    const comp = f.deflate ? deflateRawSync(f.data) : f.data;
-    const method = f.deflate ? 8 : 0;
-    const local = Buffer.alloc(30);
-    local.writeUInt32LE(0x04034b50, 0);
-    local.writeUInt16LE(method, 8);
-    local.writeUInt32LE(comp.length, 18);
-    local.writeUInt32LE(f.data.length, 22);
-    local.writeUInt16LE(name.length, 26);
-    locals.push(Buffer.concat([local, name, comp]));
-
-    const central = Buffer.alloc(46);
-    central.writeUInt32LE(0x02014b50, 0);
-    central.writeUInt16LE(method, 10);
-    central.writeUInt32LE(comp.length, 20);
-    central.writeUInt32LE(f.data.length, 24);
-    central.writeUInt16LE(name.length, 28);
-    central.writeUInt32LE(offset, 42);
-    centrals.push(Buffer.concat([central, name]));
-    offset += local.length + name.length + comp.length;
-  }
-  const cd = Buffer.concat(centrals);
-  const localBlob = Buffer.concat(locals);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(files.length, 8);
-  eocd.writeUInt16LE(files.length, 10);
-  eocd.writeUInt32LE(cd.length, 12);
-  eocd.writeUInt32LE(localBlob.length, 16);
-  return Buffer.concat([localBlob, cd, eocd]);
-}
-
 describe("unzipEntries", () => {
   it("extracts a deflated multi-entry archive and can select by name", () => {
     const zip = makeZip([
@@ -91,4 +52,16 @@ describe("unzipEntries", () => {
     const zip = makeZip([{ name: "x.csv", data: Buffer.from("a,b\n1,2\n"), deflate: false }]);
     expect(unzipEntries(zip).get("x.csv")!.toString()).toBe("a,b\n1,2\n");
   });
+});
+
+it("enforces the unzip budget even when a deflated entry understates its size", () => {
+  const zip = makeZip([{ name: "fixture", data: Buffer.alloc(1024, 1), deflate: true }]);
+  const central = zip.readUInt32LE(zip.length - 6);
+  zip.writeUInt32LE(8, central + 24);
+  expect(() => unzipEntries(zip, undefined, 32)).toThrow(/size|limit|bytes/i);
+});
+
+it("enforces the cumulative unzip budget across stored entries", () => {
+  const zip = makeZip([{ name: "one", data: Buffer.alloc(12) }, { name: "two", data: Buffer.alloc(12) }]);
+  expect(() => unzipEntries(zip, undefined, 20)).toThrow(/size|limit|bytes/i);
 });

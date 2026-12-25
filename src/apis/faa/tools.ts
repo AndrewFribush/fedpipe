@@ -4,7 +4,7 @@
 
 import { z } from "zod";
 import type { Tool } from "fastmcp";
-import { getAircraft, searchByOwner, datasetInfo } from "./sdk.js";
+import { findAircraft, searchByOwner, datasetInfo } from "./sdk.js";
 import type { Aircraft } from "./sdk.js";
 import { listResponse, recordResponse, emptyResponse } from "../../shared/response.js";
 
@@ -30,11 +30,12 @@ export const tools: Tool<any, any>[] = [
       n_number: z.string().describe("Tail number, with or without the leading 'N' — e.g. 'N628TS', '12345'"),
     }),
     execute: async (args) => {
-      const a = await getAircraft(args.n_number);
-      if (!a) return emptyResponse(`No current FAA registration for ${args.n_number.toUpperCase()}. It may be deregistered (a separate dataset) or the number is unassigned.`);
+      const { data: a, status } = await findAircraft(args.n_number);
+      if (!a) return emptyResponse(`No FAA registration in the local index for ${args.n_number.toUpperCase()}. It may be deregistered (a separate dataset) or the number is unassigned.`, { ...status });
       return recordResponse(
         `${a.nNumber}: ${a.make} ${a.model}${a.yearManufactured ? ` (${a.yearManufactured})` : ""} — ${a.owner} (${a.registrantType})${a.location ? `, ${a.location}` : ""}`,
         a as unknown as Record<string, unknown>,
+        { ...status },
       );
     },
   },
@@ -49,11 +50,11 @@ export const tools: Tool<any, any>[] = [
       limit: z.number().int().max(100).default(25).describe("Max results (default 25)"),
     }),
     execute: async (args) => {
-      const { rows, total } = await searchByOwner(args);
-      if (!rows.length) return emptyResponse(`No aircraft registered to an owner matching "${args.name}". Names are UPPERCASE as filed; try a shorter fragment.`);
+      const { rows, total, ...status } = await searchByOwner(args);
+      if (!rows.length) return emptyResponse(`No aircraft registered to an owner matching "${args.name}". Names are UPPERCASE as filed; try a shorter fragment.`, { ...status });
       return listResponse(
         `${total.toLocaleString()} aircraft registered to owner(s) matching "${args.name}", showing ${rows.length}`,
-        { items: rows.map(brief), total },
+        { items: rows.map(brief), total, meta: { ...status } },
       );
     },
   },

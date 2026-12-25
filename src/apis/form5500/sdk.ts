@@ -12,9 +12,9 @@
  * Requires Node >= 22.5 (for `node:sqlite`). No API key.
  */
 
-import { existsSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { bulkCacheDir, openSqlite, unzipEntries, csvRecords, type SqliteDb } from "../../shared/bulk.js";
+import { bulkCacheDir, bulkDownload, bulkSourceDate, ensureBulkDb, literalLike, unzipEntries, csvRecords, requireColumns, normalizeEin, type BulkStatus, type SqliteDb } from "../../shared/bulk.js";
 
 const cacheDir = () => bulkCacheDir("form5500");
 
@@ -48,11 +48,9 @@ const COLUMNS: Record<string, string> = {
 
 // ─── Ingest ──────────────────────────────────────────────────────────
 
-async function buildDb(year: number, dbPath: string, lastModified: string): Promise<void> {
-  const res = await fetch(sourceUrl(year));
-  if (!res.ok) throw new Error(`form5500: download failed (HTTP ${res.status}) for ${year}`);
-  const zip = Buffer.from(await res.arrayBuffer());
-  const entries = unzipEntries(zip);
+async function buildDb(year: number, db: SqliteDb) {
+  const { buffer, lastModified } = await bulkDownload(sourceUrl(year));
+  const entries = unzipEntries(buffer, name => name.toLowerCase().endsWith(".csv"));
   let csvBuf: Buffer | undefined;
   for (const [name, b] of entries) if (name.toLowerCase().endsWith(".csv")) { csvBuf = b; break; }
   if (!csvBuf) throw new Error("form5500: no CSV found in the archive");
@@ -60,22 +58,19 @@ async function buildDb(year: number, dbPath: string, lastModified: string): Prom
 
   const header = gen.next();
   if (header.done) throw new Error("form5500: empty dataset");
+  requireColumns(header.value.map(name => name.trim()), ["ACK_ID", "PLAN_NAME", "SPONSOR_DFE_NAME", "SPONS_DFE_EIN"]);
   const colIndex: Record<string, number> = {};
-  (header.value as string[]).forEach((name, idx) => { colIndex[name.trim()] = idx; });
+  header.value.forEach((name, idx) => { colIndex[name.trim()] = idx; });
   const picks = Object.entries(COLUMNS).map(([col, src]) => ({ col, idx: colIndex[src] ?? -1 }));
 
-  const tmp = `${dbPath}.tmp-${process.pid}`;
-  if (existsSync(tmp)) rmSync(tmp, { force: true });
-  const db = await openSqlite(tmp);
   const cols = Object.keys(COLUMNS);
-  db.exec("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;");
-  db.exec(`CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);`);
   db.exec(`CREATE TABLE plans(${cols.map(c => `${c} TEXT`).join(", ")});`);
   const insert = db.prepare(`INSERT INTO plans(${cols.join(",")}) VALUES(${cols.map(() => "?").join(",")})`);
 
   db.exec("BEGIN");
   let count = 0;
   for (const rec of gen) {
+    if (rec.length !== header.value.length) throw new Error("form5500: incomplete CSV row");
     const vals = picks.map(p => (p.idx >= 0 ? (rec[p.idx] ?? "") : ""));
     insert.run(...vals);
     count++;
@@ -84,33 +79,16 @@ async function buildDb(year: number, dbPath: string, lastModified: string): Prom
 
   db.exec("CREATE INDEX idx_ein ON plans(ein);");
   db.exec("CREATE INDEX idx_sponsor ON plans(sponsor_name);");
-  db.prepare("INSERT INTO meta(key,value) VALUES('year',?),('last_modified',?),('row_count',?),('built_at',?)")
-    .run(String(year), lastModified, String(count), new Date().toISOString());
-  db.close();
-
-  renameSync(tmp, dbPath);
+  return { rowCount: count, lastModified };
 }
 
-/** Open the local DB for `year`, downloading and indexing it if missing or
- *  stale (the source's Last-Modified changed). Returns an open handle. */
-async function ensureDb(year: number): Promise<SqliteDb> {
-  const dbPath = join(cacheDir(), `form5500_${year}.db`);
-  let lastModified = "";
-  try {
-    const head = await fetch(sourceUrl(year), { method: "HEAD" });
-    lastModified = head.headers.get("last-modified") ?? "";
-  } catch { /* offline HEAD — fall back to whatever DB exists */ }
-
-  if (existsSync(dbPath) && statSync(dbPath).size > 0) {
-    const db = await openSqlite(dbPath);
-    try {
-      const stored = db.prepare("SELECT value FROM meta WHERE key='last_modified'").get()?.value ?? "";
-      if (!lastModified || stored === lastModified) return db; // fresh (or can't check)
-    } catch { /* corrupt/old schema — rebuild */ }
-    db.close();
-  }
-  await buildDb(year, dbPath, lastModified);
-  return openSqlite(dbPath);
+async function ensureDb(year: number) {
+  if (!Number.isSafeInteger(year) || year < 1900 || year > 9999) throw new Error("form5500: invalid plan year");
+  return ensureBulkDb({
+    path: join(cacheDir(), `form5500_${year}.db`),
+    check: () => bulkSourceDate(sourceUrl(year)),
+    build: db => buildDb(year, db),
+  });
 }
 
 // ─── Public types ────────────────────────────────────────────────────
@@ -160,14 +138,14 @@ export async function searchPlans(params: {
   state?: string;
   year?: number;
   limit?: number;
-}): Promise<{ rows: PlanRow[]; total: number; year: number }> {
+}): Promise<BulkStatus & { rows: PlanRow[]; total: number; year: number }> {
   const year = params.year ?? DEFAULT_YEAR;
-  const db = await ensureDb(year);
+  const { db, status } = await ensureDb(year);
   try {
     const where: string[] = [];
     const args: unknown[] = [];
-    if (params.ein) { where.push("ein = ?"); args.push(params.ein.replace(/\D/g, "")); }
-    if (params.name) { where.push("(sponsor_name LIKE ? OR plan_name LIKE ?)"); const q = `%${params.name.toUpperCase()}%`; args.push(q, q); }
+    if (params.ein) { where.push("ein = ?"); args.push(normalizeEin(params.ein)); }
+    if (params.name) { where.push("(sponsor_name LIKE ? ESCAPE '!' OR plan_name LIKE ? ESCAPE '!')"); const q = `%${literalLike(params.name.toUpperCase())}%`; args.push(q, q); }
     if (params.state) { where.push("state = ?"); args.push(params.state.toUpperCase()); }
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const total = Number(db.prepare(`SELECT COUNT(*) n FROM plans ${clause}`).get(...args)?.n ?? 0);
@@ -175,19 +153,19 @@ export async function searchPlans(params: {
     const rows = db.prepare(
       `SELECT * FROM plans ${clause} ORDER BY CAST(active_participants AS INTEGER) DESC LIMIT ?`,
     ).all(...args, limit).map(toRow);
-    return { rows, total, year };
+    return { ...status, rows, total, year };
   } finally {
     db.close();
   }
 }
 
 /** All plans filed by one sponsor EIN. */
-export async function getPlansByEin(ein: string, year = DEFAULT_YEAR): Promise<{ rows: PlanRow[]; year: number }> {
-  const db = await ensureDb(year);
+export async function getPlansByEin(ein: string, year = DEFAULT_YEAR): Promise<BulkStatus & { rows: PlanRow[]; year: number }> {
+  const { db, status } = await ensureDb(year);
   try {
     const rows = db.prepare("SELECT * FROM plans WHERE ein = ? ORDER BY CAST(active_participants AS INTEGER) DESC")
-      .all(ein.replace(/\D/g, "")).map(toRow);
-    return { rows, year };
+      .all(normalizeEin(ein)).map(toRow);
+    return { ...status, rows, year };
   } finally {
     db.close();
   }
@@ -206,13 +184,8 @@ export function clearCache(): void {
 }
 
 /** Dataset metadata (row count, source date) for a year, building if needed. */
-export async function datasetInfo(year = DEFAULT_YEAR): Promise<{ year: number; rowCount: number; sourceLastModified: string; builtAt: string }> {
-  const db = await ensureDb(year);
-  try {
-    const meta: Record<string, string> = {};
-    for (const r of db.prepare("SELECT key, value FROM meta").all()) meta[r.key] = r.value;
-    return { year, rowCount: Number(meta.row_count ?? 0), sourceLastModified: meta.last_modified ?? "", builtAt: meta.built_at ?? "" };
-  } finally {
-    db.close();
-  }
+export async function datasetInfo(year = DEFAULT_YEAR): Promise<BulkStatus & { year: number }> {
+  const { db, status } = await ensureDb(year);
+  db.close();
+  return { ...status, year };
 }

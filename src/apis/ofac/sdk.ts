@@ -6,20 +6,13 @@
  *
  * The SDN list is the register of sanctioned people, companies, vessels, and
  * aircraft. It's a small (~6MB) CSV that redirects to a signed download; this
- * fetches it (disk-cached), parses it, and answers "is this name sanctioned"
+ * fetches and validates it, parses it, and answers "is this name sanctioned"
  * from an in-memory index. No API key. Works on any Node (no SQLite).
  */
 
-import { createClient } from "../../shared/client.js";
-import { csvRecords } from "../../shared/bulk.js";
+import { bulkDownload, bulkSnapshot, csvRecords } from "../../shared/bulk.js";
 
-const api = createClient({
-  baseUrl: "https://sanctionslistservice.ofac.treas.gov",
-  name: "ofac",
-  rateLimit: { perSecond: 1, burst: 3 },
-  cacheTtlMs: 12 * 60 * 60 * 1000, // OFAC updates as needed; refresh twice daily
-  timeoutMs: 45_000,
-});
+const URL = "https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.CSV";
 
 /** One SDN entry. The CSV is headerless; columns are the standard SDN layout. */
 export interface SdnEntry {
@@ -48,22 +41,19 @@ function mapRow(r: string[]): SdnEntry {
   };
 }
 
-// Module-level parsed cache so we don't re-parse the ~6MB CSV every call.
-let memo: { rows: SdnEntry[]; at: number } | null = null;
-const MEMO_TTL = 6 * 60 * 60 * 1000;
-
-async function entries(): Promise<SdnEntry[]> {
-  if (memo && Date.now() - memo.at < MEMO_TTL) return memo.rows;
-  const text = await api.getText("/api/PublicationPreview/exports/SDN.CSV");
+const snapshot = bulkSnapshot(async () => {
+  const { buffer } = await bulkDownload(URL, {}, 16 * 1024 * 1024);
   const rows: SdnEntry[] = [];
-  for (const rec of csvRecords(text)) {
-    if (rec.length < 4) continue;
-    const e = mapRow(rec);
-    if (e.name) rows.push(e);
+  for (const rec of csvRecords(buffer.toString("utf8"))) {
+    if (rec.length < 4 || !/^\d+$/.test(rec[0].trim()) || !rec[1].trim()) {
+      throw new Error("ofac: unexpected SDN CSV row");
+    }
+    rows.push(mapRow(rec));
   }
-  memo = { rows, at: Date.now() };
+  if (!rows.length) throw new Error("ofac: empty SDN CSV");
   return rows;
-}
+}, 6 * 60 * 60 * 1000);
+const entries = snapshot.get;
 
 /** Search the SDN list by name substring (case-insensitive). */
 export async function searchSdn(query: string, limit = 25): Promise<{ matches: SdnEntry[]; total: number; listSize: number }> {
@@ -74,6 +64,5 @@ export async function searchSdn(query: string, limit = 25): Promise<{ matches: S
 }
 
 export function clearCache(): void {
-  memo = null;
-  api.clearCache();
+  snapshot.clear();
 }

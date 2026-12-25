@@ -33,6 +33,7 @@ import { buildInstructions } from "./server/instructions.js";
 import { strictParams, normalizeArgs, capToolOutput, editDistance } from "./server/hardening.js";
 import { buildAnalysisPrompts } from "./server/prompts.js";
 import { executeInSandbox } from "./shared/sandbox.js";
+import { startHttpTransport } from "./shared/transport.js";
 import { DOMAINS, type ApiModule } from "./shared/types.js";
 import { readFileSync } from "node:fs";
 
@@ -142,119 +143,93 @@ Docs: https://github.com/AndrewFribush/fedpipe`);
 if (doctor) {
   const live = process.argv.includes("--live");
   const asJson = process.argv.includes("--json");
-  if (asJson) {
-    const report = MODULES.map(m => {
-      const envVars = m.auth ? (Array.isArray(m.auth.envVar) ? m.auth.envVar : [m.auth.envVar]) : [];
-      const unset = envVars.filter(v => !process.env[v]);
-      return {
-        module: m.name,
-        toolCount: m.tools.length,
-        keyStatus: !envVars.length ? "not_required"
-          : !unset.length ? "configured"
-          : m.auth?.optional ? "optional_missing"
-          : "missing",
-        missingEnvVars: unset.length ? unset : undefined,
-        signup: unset.length ? m.auth?.signup : undefined,
-      };
-    });
-    console.log(JSON.stringify({ modules: report.length, tools: report.reduce((n, r) => n + r.toolCount, 0), report }, null, 2));
-    process.exit(0);
-  }
-  const tty = process.stdout.isTTY ?? false;
-  const green = (t: string) => (tty ? `\x1b[32m${t}\x1b[0m` : t);
-  const red = (t: string) => (tty ? `\x1b[31m${t}\x1b[0m` : t);
-  const dim = (t: string) => (tty ? `\x1b[2m${t}\x1b[0m` : t);
-
-  console.log(`fedpipe doctor — ${MODULES.length} modules, ${MODULES.reduce((n, m) => n + m.tools.length, 0)} tools\n`);
-
-  let keyless = 0, keyed = 0, missing = 0;
-  const missingRows: string[] = [];
-  for (const m of MODULES) {
-    const envVars = m.auth ? (Array.isArray(m.auth.envVar) ? m.auth.envVar : [m.auth.envVar]) : [];
-    if (!envVars.length) { keyless++; continue; }
-    const unset = envVars.filter(v => !process.env[v]);
-    if (unset.length && m.auth?.optional) {
-      keyless++; // works without a key; a key only raises the quota
-      missingRows.push(`  ${dim("○")} ${m.name.padEnd(18)} works keyless ${dim(`(set ${unset.join(", ")} to raise quota — ${m.auth.signup})`)}`);
-    } else if (unset.length) {
-      missing++;
-      missingRows.push(`  ${red("✗")} ${m.name.padEnd(18)} needs ${unset.join(", ")}${m.auth?.signup ? dim(`  → ${m.auth.signup}`) : ""}`);
-    } else {
-      keyed++;
-    }
-  }
-  console.log(`${green("✓")} ${keyless} modules need no API key`);
-  console.log(`${green("✓")} ${keyed} keyed modules have their keys set`);
-  if (missingRows.length) {
-    if (missing) console.log(`${red("✗")} ${missing} modules are missing required keys:`);
-    for (const r of missingRows) console.log(r);
+  const fresh = process.argv.includes("--fresh");
+  const report = MODULES.map(m => {
+    const envVars = m.auth ? [m.auth.envVar].flat() : [];
+    const unset = envVars.filter(variable => !process.env[variable]);
+    return {
+      module: m.name,
+      toolCount: m.tools.length,
+      keyStatus: !envVars.length ? "not_required"
+        : !unset.length ? "configured"
+        : m.auth?.optional ? "optional_missing" : "missing",
+      missingEnvVars: unset.length ? unset : undefined,
+      signup: unset.length ? m.auth?.signup : undefined,
+    };
+  });
+  const tools = report.reduce((count, entry) => count + entry.toolCount, 0);
+  const probes: { module: string; status: "ok" | "failed" | "skipped"; tool?: string; elapsedMs?: number; detail?: string }[] = [];
+  const write = (line: string) => { if (!asJson) console.log(line); };
+  write(`fedpipe doctor: ${report.length} modules, ${tools} tools`);
+  for (const entry of report) {
+    if (entry.missingEnvVars) write(`  ${entry.module}: ${entry.keyStatus} (${entry.missingEnvVars.join(", ")}) ${entry.signup ?? ""}`.trimEnd());
   }
 
-  let liveFailures = 0;
   if (live) {
-    if (process.argv.includes("--fresh")) {
-      // True connectivity check: bypass the disk cache for these probes.
-      for (const m of MODULES) {
-        try { (await import(`./apis/${m.name}/sdk.js`) as { clearCache?: () => void }).clearCache?.(); } catch { /* no sdk cache */ }
-      }
-      console.log("\nLive connectivity — cache cleared, hitting the real APIs:");
-    } else {
-      console.log("\nLive connectivity (one no-argument tool per reachable module; may serve from cache — add --fresh to force network):");
-    }
+    write(fresh ? "\nLive connectivity with cleared caches:" : "\nLive connectivity (cached replies may be used):");
     const ctx: any = { log: { debug() {}, error() {}, info() {}, warn() {} } };
-    for (const m of MODULES) {
-      const envVars = m.auth ? (Array.isArray(m.auth.envVar) ? m.auth.envVar : [m.auth.envVar]) : [];
-      if (envVars.some(v => !process.env[v])) continue;
+    for (const [index, m] of MODULES.entries()) {
+      if (report[index].keyStatus === "missing") {
+        probes.push({ module: m.name, status: "skipped", detail: "required configuration missing" });
+        continue;
+      }
+      if (fresh) {
+        try { (await import(`./apis/${m.name}/sdk.js`) as { clearCache?: () => void }).clearCache?.(); }
+        catch { /* the module may have no cache */ }
+      }
       const candidates = m.tools.filter(t => {
         const shape = (t.parameters as any)?.shape ?? {};
-        return Object.values(shape).every((f: any) => {
-          const tn = f?._def?.typeName ?? f?._def?.type;
-          return tn === "ZodOptional" || tn === "optional" || tn === "ZodDefault" || tn === "default";
+        return Object.values(shape).every((field: any) => {
+          const kind = field?._def?.typeName ?? field?._def?.type;
+          return ["ZodOptional", "optional", "ZodDefault", "default"].includes(kind);
         });
       }).slice(0, 5);
-      if (!candidates.length) { console.log(`  ${dim("–")} ${m.name.padEnd(18)} ${dim("(no argument-free tool to probe)")}`); continue; }
-      let lastErr = "";
-      let ok = false;
+      let result: (typeof probes)[number] = { module: m.name, status: "skipped", detail: "no argument-free connectivity probe" };
       for (const probe of candidates) {
-        const t0 = Date.now();
-        // Keep the probe cheap: ask for a single row when the tool paginates.
+        const start = Date.now();
         const shape = (probe.parameters as any)?.shape ?? {};
-        const limitKey = ["limit", "per_page", "page_size", "top", "pagesize", "rows", "length"].find(k => k in shape);
-        const probeArgs = limitKey ? { [limitKey]: 1 } : {};
+        const limit = ["limit", "per_page", "page_size", "top", "pagesize", "rows", "length"].find(key => key in shape);
+        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          const out = await Promise.race([
-            probe.execute!(probeArgs, ctx),
-            new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timeout after 15s")), 15_000)),
-          ]);
-          // A guarded "provide a filter" empty is not a connectivity signal — try the next tool.
-          if (typeof out === "string" && /"dataType":"empty"/.test(out) && /provide|filter|required/i.test(out)) {
-            lastErr = `${probe.name}: needs filters`;
-            continue;
+          const deadline = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("probe deadline")), 15_000);
+          });
+          const resultValue = await Promise.race([probe.execute!(limit ? { [limit]: 1 } : {}, ctx), deadline]);
+          let envelope: any = resultValue;
+          if (typeof resultValue === "string") {
+            try { envelope = JSON.parse(resultValue); } catch { /* some tools return plain text */ }
           }
-          console.log(`  ${green("✓")} ${m.name.padEnd(18)} ${probe.name} ${dim(`(${Date.now() - t0}ms)`)}`);
-          ok = true;
-          break;
-        } catch (e: any) {
-          lastErr = `${probe.name}: ${String(e?.message ?? e).slice(0, 90)}`;
-          if (/provide|required|filter/i.test(lastErr)) continue;
-          break;
+          if (envelope?.dataType === "empty" && /provide|filter|required/i.test(envelope.summary ?? "")) continue;
+          if (resultValue == null || typeof resultValue === "string" && !resultValue.trim() ||
+              envelope?.isError === true || envelope?.dataType === "error" ||
+              typeof resultValue === "string" && /^error\b/i.test(resultValue)) {
+            throw new Error("tool reported an error");
+          }
+          result = { module: m.name, tool: probe.name, status: "ok", elapsedMs: Date.now() - start };
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "";
+          const httpStatus = /\bHTTP [45]\d\d\b/.exec(message)?.[0];
+          result = {
+            module: m.name, tool: probe.name, status: "failed", elapsedMs: Date.now() - start,
+            detail: httpStatus ?? (message === "probe deadline" ? "probe timed out" : "upstream probe failed"),
+          };
+        } finally {
+          clearTimeout(timer);
         }
+        break;
       }
-      if (!ok) {
-        // "needs filters" is a probe limitation, not a connectivity failure.
-        if (/needs filters|provide|required/i.test(lastErr)) {
-          console.log(`  ${dim("–")} ${m.name.padEnd(18)} ${dim(`(no probe-able tool: ${lastErr})`)}`);
-        } else {
-          liveFailures++;
-          console.log(`  ${red("✗")} ${m.name.padEnd(18)} ${lastErr}`);
-        }
-      }
+      probes.push(result);
+      write(`  ${result.module}: ${result.status}${result.tool ? ` (${result.tool})` : ""}${result.detail ? ` ${result.detail}` : ""}`);
     }
   } else {
-    console.log(dim("\nRun with --live to also ping each module's API."));
+    write("\nRun with --live to also ping each module's API.");
   }
-  // Scriptable: non-zero when required keys are missing or live probes failed.
-  process.exit(missing > 0 || liveFailures > 0 ? 1 : 0);
+
+  const json = asJson ? JSON.stringify({ modules: report.length, tools, report, ...(live ? { live: probes } : {}) }, null, 2) + "\n" : "";
+  await new Promise<void>((resolve, reject) => {
+    process.stdout.write(json, error => { if (error) reject(error); else resolve(); });
+  });
+  process.exit(report.some(entry => entry.keyStatus === "missing") || probes.some(probe => probe.status === "failed") ? 1 : 0);
 }
 
 if (listModules) {
@@ -1144,18 +1119,13 @@ server.addResource({
 // ─── Start ───────────────────────────────────────────────────────────
 
 if (transport === "httpStream") {
-  server.start({
-    transportType: "httpStream",
-    httpStream: {
-      port,
-      // Bind to localhost only — prevents network exposure.
-      // Set MCP_HOST=0.0.0.0 to allow external access (e.g. behind a reverse proxy).
-      host: process.env.MCP_HOST ?? "127.0.0.1",
-    },
-  });
-  const host = process.env.MCP_HOST ?? "127.0.0.1";
-  console.error(`MCP server listening on http://${host}:${port}/mcp (HTTP Stream)`);
+  const http = await startHttpTransport(server, { port, host: process.env.MCP_HOST });
+  const address = http.address();
+  if (address && typeof address !== "string") {
+    const hostname = address.family === "IPv6" ? `[${address.address}]` : address.address;
+    console.error(`MCP server listening on http://${hostname}:${address.port}/mcp (HTTP Stream)`);
+  }
   console.error(`${activeModules.length} modules, ${activeModules.reduce((n, m) => n + m.tools.length, 0)} tools`);
 } else {
-  server.start({ transportType: "stdio" });
+  await server.start({ transportType: "stdio" });
 }

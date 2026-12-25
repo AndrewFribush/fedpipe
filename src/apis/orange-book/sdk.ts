@@ -10,7 +10,7 @@
  * No API key.
  */
 
-import { unzipEntries } from "../../shared/bulk.js";
+import { bulkDownload, bulkSnapshot, requireColumns, unzipEntries } from "../../shared/bulk.js";
 
 const URL = "https://www.fda.gov/media/76860/download?attachment";
 const MEMO_TTL = 24 * 60 * 60 * 1000;
@@ -40,13 +40,13 @@ export interface OrangeBookPatent {
   useCode: string | null;
 }
 
-interface Loaded { products: OrangeBookProduct[]; patents: OrangeBookPatent[]; at: number }
-let memo: Loaded | null = null;
+interface Loaded { products: OrangeBookProduct[]; patents: OrangeBookPatent[] }
 
 /** Parse a tilde-delimited file into rows keyed by header name. */
-function parseTilde(text: string): Record<string, string>[] {
+function parseTilde(text: string, fields: string[]): Record<string, string>[] {
   const lines = text.split(/\r?\n/);
   const header = (lines.shift() ?? "").split("~").map(h => h.trim());
+  requireColumns(header, fields);
   const out: Record<string, string>[] = [];
   for (const line of lines) {
     if (!line) continue;
@@ -58,16 +58,14 @@ function parseTilde(text: string): Record<string, string>[] {
   return out;
 }
 
-async function load(): Promise<Loaded> {
-  if (memo && Date.now() - memo.at < MEMO_TTL) return memo;
-  const res = await fetch(URL);
-  if (!res.ok) throw new Error(`orange-book: download failed (HTTP ${res.status})`);
-  const entries = unzipEntries(Buffer.from(await res.arrayBuffer()), ["products.txt", "patent.txt"]);
+const snapshot = bulkSnapshot(async (): Promise<Loaded> => {
+  const { buffer } = await bulkDownload(URL, {}, 32 * 1024 * 1024);
+  const entries = unzipEntries(buffer, ["products.txt", "patent.txt"]);
   const prodRaw = entries.get("products.txt");
   const patRaw = entries.get("patent.txt");
   if (!prodRaw || !patRaw) throw new Error("orange-book: expected products.txt and patent.txt in the archive");
 
-  const products: OrangeBookProduct[] = parseTilde(prodRaw.toString("utf8")).map(r => ({
+  const products: OrangeBookProduct[] = parseTilde(prodRaw.toString("utf8"), ["Appl_No", "Ingredient", "Trade_Name"]).map(r => ({
     ingredient: r.Ingredient ?? "",
     tradeName: r.Trade_Name ?? "",
     applicant: r.Applicant_Full_Name || r.Applicant || "",
@@ -81,7 +79,7 @@ async function load(): Promise<Loaded> {
     marketingStatus: r.Type ?? "",
     referenceListedDrug: (r.RLD ?? "").toLowerCase() === "yes",
   }));
-  const patents: OrangeBookPatent[] = parseTilde(patRaw.toString("utf8")).map(r => ({
+  const patents: OrangeBookPatent[] = parseTilde(patRaw.toString("utf8"), ["Appl_No", "Patent_No"]).map(r => ({
     applNo: r.Appl_No ?? "",
     productNo: r.Product_No ?? "",
     patentNo: r.Patent_No ?? "",
@@ -91,14 +89,14 @@ async function load(): Promise<Loaded> {
     useCode: r.Patent_Use_Code || null,
   }));
 
-  memo = { products, patents, at: Date.now() };
-  return memo;
-}
+  if (!products.length || !patents.length) throw new Error("orange-book: empty dataset");
+  return { products, patents };
+}, MEMO_TTL);
 
 /** Search approved products by trade name or active ingredient (substring). */
 export async function searchProducts(query: string, limit = 25): Promise<{ rows: OrangeBookProduct[]; total: number }> {
   const q = query.trim().toUpperCase();
-  const { products } = await load();
+  const { products } = await snapshot.get();
   const rows = products.filter(p => p.tradeName.toUpperCase().includes(q) || p.ingredient.toUpperCase().includes(q));
   return { rows: rows.slice(0, limit), total: rows.length };
 }
@@ -106,11 +104,11 @@ export async function searchProducts(query: string, limit = 25): Promise<{ rows:
 /** Patents (and expiry) listed for an application number. */
 export async function patentsForApplication(applNo: string): Promise<{ product: OrangeBookProduct | null; patents: OrangeBookPatent[] }> {
   const no = applNo.replace(/\D/g, "");
-  const { products, patents } = await load();
+  const { products, patents } = await snapshot.get();
   const product = products.find(p => p.applNo === no) ?? null;
   return { product, patents: patents.filter(p => p.applNo === no) };
 }
 
 export function clearCache(): void {
-  memo = null;
+  snapshot.clear();
 }

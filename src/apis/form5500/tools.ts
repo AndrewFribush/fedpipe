@@ -39,13 +39,13 @@ export const tools: Tool<any, any>[] = [
       if (!args.name && !args.ein && !args.state) {
         return emptyResponse("Provide at least one of: name, ein, or state.");
       }
-      const { rows, total, year } = await searchPlans(args);
+      const { rows, total, year, ...status } = await searchPlans(args);
       if (!rows.length) {
-        return emptyResponse(`No Form 5500 (${year}) filings match. Names are UPPERCASE as filed; try a shorter fragment or a different year.`);
+        return emptyResponse(`No Form 5500 (${year}) filings match. Names are UPPERCASE as filed; try a shorter fragment or a different year.`, { ...status });
       }
       return listResponse(
         `${total.toLocaleString()} Form 5500 (${year}) filing(s) match, showing ${rows.length} by participant count`,
-        { items: rows.map(brief), total },
+        { items: rows.map(brief), total, meta: { ...status } },
       );
     },
   },
@@ -59,9 +59,9 @@ export const tools: Tool<any, any>[] = [
       year: z.number().int().optional().describe(`Plan year dataset (default ${DEFAULT_YEAR})`),
     }),
     execute: async (args) => {
-      const { rows, year } = await getPlansByEin(args.ein, args.year);
+      const { rows, year, ...status } = await getPlansByEin(args.ein, args.year);
       if (!rows.length) {
-        return emptyResponse(`No Form 5500 (${year}) plans for EIN ${args.ein}. This dataset covers larger plans (100+ participants) and DFEs; small plans file 5500-SF (a separate dataset).`);
+        return emptyResponse(`No Form 5500 (${year}) plans for EIN ${args.ein}. This dataset covers larger plans (100+ participants) and DFEs; small plans file 5500-SF (a separate dataset).`, { ...status });
       }
       const totalActive = rows.reduce((n, r) => n + (r.activeParticipants ?? 0), 0);
       return recordResponse(
@@ -74,6 +74,7 @@ export const tools: Tool<any, any>[] = [
           totalActiveParticipants: totalActive,
           plans: rows.map(brief),
         },
+        { ...status },
       );
     },
   },

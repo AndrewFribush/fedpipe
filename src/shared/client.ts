@@ -12,10 +12,8 @@
  *   - Auth via query param, header, or request body
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from "node:fs";
-import { writeFile, rename } from "node:fs/promises";
-import { join, dirname } from "node:path";
-import { homedir, tmpdir } from "node:os";
+import { DiskCache, digest } from "./cache.js";
+import { byteLimit, discardBody, fetchPublic, HttpFailure, readBody, SENSITIVE_FIELD, withDeadline } from "./http.js";
 
 // ─── Types ───────────────────────────────────────────────────────────
 
@@ -63,8 +61,12 @@ export interface ClientConfig {
   /** Custom error detector — some APIs return 200 OK with errors in the body */
   checkError?: (data: unknown) => string | null;
 
-  /** Treat successful empty/204 bodies as null instead of a JSON parse error. */
+  /** Accept a documented 204 as null and require an array or data-array envelope for JSON. */
   emptyBodyAsNull?: boolean;
+  /** Optional endpoint contract. Checked before caching a successful response. */
+  validateResponse?: (data: unknown, path: string) => boolean;
+  /** Metadata for upstream responses. Raw query strings, headers and request bodies are excluded. */
+  onResponse?: (record: { origin: string; method: string; status: number; fetchedAt: string; sha256: string }) => void;
 }
 
 /** Param values: string, number, string[] (for repeated keys like facets[series][]), or undefined to skip */
@@ -184,397 +186,44 @@ export class TokenBucket {
   }
 }
 
-// ─── Disk-backed TTL Cache ────────────────────────────────────────────
-//
-// Single consolidated JSON file shared by all modules. Lazy-loaded on
-// first cache miss. LRU eviction per module keeps memory bounded.
-// Async writes don't block the event loop. Global write coalescing
-// batches all module updates into one disk write.
+// Each attempt has a total deadline across redirects, headers and the body.
+const RETRYABLE = new Set([429, 502, 503, 504]);
+const MAX_RETRY_WAIT_MS = 30_000;
+const MAX_BODY_BYTES = 64 * 1024 * 1024;
 
-function getCacheDir(): string {
-  const base = process.env.XDG_CACHE_HOME || join(homedir(), ".cache");
-  const dir = join(base, "fedpipe");
-  try {
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-    return dir;
-  } catch {
-    const fallback = join(tmpdir(), "fedpipe");
-    if (!existsSync(fallback)) mkdirSync(fallback, { recursive: true });
-    return fallback;
-  }
+function retryDelay(header: string | null, attempt: number): number {
+  if (header && /^\s*\d+\s*$/.test(header)) return Number(header) * 1000;
+  const date = header ? Date.parse(header) : NaN;
+  if (Number.isFinite(date)) return Math.max(0, date - Date.now());
+  return Math.floor(1000 * 2 ** attempt * (0.5 + Math.random() * 0.5));
 }
 
-const CACHE_DIR = getCacheDir();
-const CACHE_FILE = join(CACHE_DIR, "cache.json");
-const MAX_ENTRIES_PER_MODULE = 200;
-
-interface CacheEntry { data: unknown; expires: number; lastAccess: number; volatile?: boolean; }
-
-/**
- * Entries whose serialized payload exceeds this stay in-memory only — still
- * cached for the session, but never written to cache.json. Without the cap a
- * few multi-MB responses (World Bank's full indicator catalog, FRED's
- * category tree) balloon the store to 80MB+, making every debounced flush
- * re-serialize it all on the event loop.
- */
-const MAX_PERSISTED_ENTRY_BYTES = Number(process.env.FEDPIPE_CACHE_MAX_ENTRY_BYTES ?? 2_000_000);
-
-// ─── Global disk store (shared by all DiskCache instances) ───────────
-
-let _globalLoaded = false;
-let _globalDirty = false;
-let _globalWriteTimer: ReturnType<typeof setTimeout> | undefined;
-
-/** namespace → key → entry */
-const _globalStore = new Map<string, Map<string, CacheEntry>>();
-
-function loadGlobal(): void {
-  if (_globalLoaded) return;
-  _globalLoaded = true;
-  try {
-    if (!existsSync(CACHE_FILE)) {
-      // Migrate: try loading legacy per-module files
-      migrateLegacyFiles();
-      return;
-    }
-    const raw = JSON.parse(readFileSync(CACHE_FILE, "utf-8")) as Record<string, Record<string, CacheEntry>>;
-    const now = Date.now();
-    let totalLoaded = 0;
-    for (const [ns, entries] of Object.entries(raw)) {
-      const map = new Map<string, CacheEntry>();
-      for (const [key, entry] of Object.entries(entries)) {
-        if (entry.expires > now) {
-          map.set(key, entry);
-          totalLoaded++;
-        }
-      }
-      if (map.size > 0) _globalStore.set(ns, map);
-    }
-    if (totalLoaded > 0 && process.env.DEBUG_CACHE) {
-      console.error(`Cache: loaded ${totalLoaded} entries from disk (${_globalStore.size} modules)`);
-    }
-  } catch {
-    // Corrupted — start fresh
+function hasSensitiveFields(value: unknown, depth = 0): boolean {
+  if (!value || typeof value !== "object") return false;
+  if (depth === 32) return true;
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue;
+    const child = (value as Record<string, unknown>)[key];
+    if (SENSITIVE_FIELD.test(key) && child != null || hasSensitiveFields(child, depth + 1)) return true;
   }
+  return false;
 }
 
-/** One-time migration from the old per-module *.json files to the consolidated cache.json */
-function migrateLegacyFiles(): void {
-  try {
-    const { readdirSync, unlinkSync } = require("node:fs") as typeof import("node:fs");
-    const files = readdirSync(CACHE_DIR).filter((f: string) => f.endsWith(".json") && f !== "cache.json");
-    if (files.length === 0) return;
-
-    const now = Date.now();
-    let migrated = 0;
-    for (const file of files) {
-      try {
-        const ns = file.replace(/\.json$/, "");
-        const raw = JSON.parse(readFileSync(join(CACHE_DIR, file), "utf-8")) as Record<string, CacheEntry>;
-        const map = new Map<string, CacheEntry>();
-        for (const [key, entry] of Object.entries(raw)) {
-          if (entry.expires > now) {
-            // Add lastAccess if missing (legacy entries don't have it)
-            if (!entry.lastAccess) entry.lastAccess = now;
-            map.set(key, entry);
-            migrated++;
-          }
-        }
-        if (map.size > 0) _globalStore.set(ns, map);
-        unlinkSync(join(CACHE_DIR, file)); // Remove legacy file
-      } catch {
-        // Skip corrupt file
-      }
-    }
-    if (migrated > 0) {
-      _globalDirty = true;
-      scheduleGlobalWrite();
-      if (process.env.DEBUG_CACHE) {
-        console.error(`Cache: migrated ${migrated} entries from ${files.length} legacy files`);
-      }
-    }
-  } catch {
-    // Migration is best-effort
+function checkJsonEnvelope(data: unknown, expectDataArray: boolean): void {
+  if (Array.isArray(data)) return;
+  if (!data || typeof data !== "object" || Object.keys(data).length === 0) {
+    throw new HttpFailure("unexpected upstream JSON shape");
   }
-}
-
-let _exitFlushRegistered = false;
-
-/** Synchronous flush for process exit — the debounced timer is unref'd and
- * dies with the process, which silently lost every response cached in a
- * session's final 2 seconds (short MCP sessions never warmed the cache). */
-
-/** Merge our in-memory entries over what's currently on disk — two concurrent
- * server processes (Claude Desktop + VS Code) otherwise clobber each other's
- * cache with last-writer-wins over the whole file. */
-function mergedCacheObject(now: number): Record<string, Record<string, CacheEntry>> {
-  let base: Record<string, Record<string, CacheEntry>> = {};
-  try {
-    if (existsSync(CACHE_FILE)) {
-      const disk = JSON.parse(readFileSync(CACHE_FILE, "utf-8")) as Record<string, Record<string, CacheEntry>>;
-      for (const [ns, entries] of Object.entries(disk)) {
-        const keep: Record<string, CacheEntry> = {};
-        for (const [k, e] of Object.entries(entries)) if (e.expires > now) keep[k] = e;
-        if (Object.keys(keep).length) base[ns] = keep;
-      }
-    }
-  } catch { base = {}; }
-  for (const [ns, map] of _globalStore) {
-    const entries: Record<string, CacheEntry> = base[ns] ?? {};
-    for (const [key, entry] of map) {
-      if (entry.expires > now && !entry.volatile) entries[key] = entry;
-    }
-    if (Object.keys(entries).length > 0) base[ns] = entries;
-    else delete base[ns];
+  const envelope = data as Record<string, unknown>;
+  const error = envelope.error;
+  if ((error && (typeof error !== "object" || Object.keys(error).length > 0)) ||
+      (Array.isArray(envelope.errors) && envelope.errors.length > 0) ||
+      envelope.success === false ||
+      (typeof envelope.error_code === "number" && envelope.error_code >= 400)) {
+    throw new HttpFailure("upstream API reported an error");
   }
-  return base;
-}
-
-function flushGlobalSync(): void {
-  if (!_globalDirty) return;
-  _globalDirty = false;
-  try {
-    mkdirSync(dirname(CACHE_FILE), { recursive: true });
-    // Write-then-rename: a crash mid-write must not corrupt the cache file.
-    const tmp = `${CACHE_FILE}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(mergedCacheObject(Date.now())), "utf-8");
-    renameSync(tmp, CACHE_FILE);
-  } catch { /* best effort */ }
-}
-
-function scheduleGlobalWrite(): void {
-  if (!_exitFlushRegistered) {
-    _exitFlushRegistered = true;
-    process.on("exit", flushGlobalSync);
-    for (const sig of ["SIGINT", "SIGTERM"] as const) {
-      process.on(sig, () => { flushGlobalSync(); process.exit(sig === "SIGINT" ? 130 : 143); });
-    }
-  }
-  if (_globalWriteTimer) return;
-  _globalWriteTimer = setTimeout(() => {
-    _globalWriteTimer = undefined;
-    if (!_globalDirty) return;
-    _globalDirty = false;
-    // Async write-then-rename — non-blocking, atomic, merged over the
-    // on-disk state so concurrent server processes don't clobber each other.
-    const tmp = `${CACHE_FILE}.${process.pid}.tmp`;
-    writeFile(tmp, JSON.stringify(mergedCacheObject(Date.now())), "utf-8")
-      .then(() => rename(tmp, CACHE_FILE))
-      .catch(() => {});
-  }, 2000);
-  if (typeof _globalWriteTimer === "object" && "unref" in _globalWriteTimer) {
-    _globalWriteTimer.unref();
-  }
-}
-
-// ─── Per-module cache interface ──────────────────────────────────────
-
-class DiskCache {
-  private ns: string;
-  private ttlMs: number;
-
-  constructor(ttlMs: number, name: string) {
-    this.ttlMs = ttlMs;
-    this.ns = name;
-  }
-
-  private getMap(): Map<string, CacheEntry> {
-    loadGlobal(); // Lazy — only reads disk on first access
-    let map = _globalStore.get(this.ns);
-    if (!map) {
-      map = new Map();
-      _globalStore.set(this.ns, map);
-    }
-    return map;
-  }
-
-  get(key: string): unknown | undefined {
-    const map = this.getMap();
-    const entry = map.get(key);
-    if (!entry) return undefined;
-    if (Date.now() > entry.expires) {
-      map.delete(key);
-      _globalDirty = true;
-      scheduleGlobalWrite();
-      return undefined;
-    }
-    // Update last access for LRU
-    entry.lastAccess = Date.now();
-    return entry.data;
-  }
-
-  set(key: string, data: unknown): void {
-    if (this.ttlMs <= 0) return;
-    const map = this.getMap();
-
-    // LRU eviction if at capacity
-    if (map.size >= MAX_ENTRIES_PER_MODULE && !map.has(key)) {
-      let oldestKey: string | undefined;
-      let oldestAccess = Infinity;
-      for (const [k, e] of map) {
-        const access = e.lastAccess ?? e.expires - this.ttlMs;
-        if (access < oldestAccess) {
-          oldestAccess = access;
-          oldestKey = k;
-        }
-      }
-      if (oldestKey) map.delete(oldestKey);
-    }
-
-    const now = Date.now();
-    let volatile = false;
-    try {
-      volatile = JSON.stringify(data).length > MAX_PERSISTED_ENTRY_BYTES;
-    } catch {
-      volatile = true; // unserializable — keep off disk
-    }
-    map.set(key, { data, expires: now + this.ttlMs, lastAccess: now, volatile });
-    if (!volatile) {
-      _globalDirty = true;
-      scheduleGlobalWrite();
-    }
-  }
-
-  clear(): void {
-    _globalStore.delete(this.ns);
-    _globalDirty = true;
-    scheduleGlobalWrite();
-  }
-
-  get size(): number {
-    const map = _globalStore.get(this.ns);
-    if (!map) return 0;
-    const now = Date.now();
-    let count = 0;
-    for (const entry of map.values()) {
-      if (now <= entry.expires) count++;
-    }
-    return count;
-  }
-}
-
-// ─── Fetch with timeout ──────────────────────────────────────────────
-
-
-/** Max response body we will buffer — a broken/runaway upstream must not
- * OOM the server. Big legit payloads (WB catalog ~20MB) fit comfortably. */
-const MAX_BODY_BYTES = Number(process.env.FEDPIPE_MAX_BODY_BYTES ?? 64 * 1024 * 1024);
-
-/** Read a response body with a deadline and a size cap — the fetch abort
- * timer stops at headers, so a stalled or unbounded body would otherwise
- * hang the call or exhaust memory. */
-async function textWithTimeout(res: Response, timeoutMs: number, name: string): Promise<string> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const read = (async () => {
-    if (!res.body) return res.text();
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > MAX_BODY_BYTES) {
-        reader.cancel().catch(() => {});
-        throw new Error(`${name}: response body exceeded ${Math.round(MAX_BODY_BYTES / 1e6)}MB — refusing to buffer it`);
-      }
-      chunks.push(value);
-    }
-    return Buffer.concat(chunks).toString("utf-8");
-  })();
-  try {
-    return await Promise.race([
-      read,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${name}: body read timed out after ${timeoutMs}ms`)), timeoutMs);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function fetchTimeout(url: string, init: RequestInit | undefined, timeoutMs: number): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-// ─── Retry logic ─────────────────────────────────────────────────────
-
-const RETRYABLE = [429, 502, 503, 504];
-
-/**
- * Parse a `Retry-After` header value.
- * RFC 7231 allows either delta-seconds (an integer) or an HTTP-date.
- * Returns the wait time in ms, or null if the header is absent/unparseable.
- */
-function parseRetryAfter(header: string | null): number | null {
-  if (!header) return null;
-  const trimmed = header.trim();
-  // Delta-seconds form
-  if (/^\d+$/.test(trimmed)) {
-    return parseInt(trimmed, 10) * 1000;
-  }
-  // HTTP-date form (e.g. "Wed, 21 Oct 2026 07:28:00 GMT")
-  const dateMs = Date.parse(trimmed);
-  if (!isNaN(dateMs)) {
-    return Math.max(0, dateMs - Date.now());
-  }
-  return null;
-}
-
-/** Exponential backoff with full jitter; prevents synchronized retry stampedes. */
-function backoffDelay(attempt: number): number {
-  const base = 1000 * 2 ** attempt;
-  return Math.floor(base * (0.5 + Math.random() * 0.5));
-}
-
-async function fetchRetry(
-  url: string,
-  init: RequestInit | undefined,
-  timeoutMs: number,
-  limiter: TokenBucket,
-  name: string,
-  maxRetries = 2,
-): Promise<Response> {
-  let lastErr: Error | null = null;
-
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    await limiter.acquire();
-    try {
-      const res = await fetchTimeout(url, init, timeoutMs);
-      if (RETRYABLE.includes(res.status) && attempt < maxRetries) {
-        const retryAfterMs = parseRetryAfter(res.headers.get("Retry-After"));
-        const delay = retryAfterMs ?? backoffDelay(attempt);
-        console.error(`${name}: HTTP ${res.status}, retry in ${delay}ms (${attempt + 1}/${maxRetries})`);
-        await new Promise(r => setTimeout(r, delay));
-        continue;
-      }
-      return res;
-    } catch (e) {
-      lastErr = e instanceof Error ? e : new Error(String(e));
-      // Offline replay stubs fetch with this sentinel — retrying it just
-      // burns backoff sleeps.
-      if (lastErr.message.includes("OFFLINE_REPLAY_MISS")) throw lastErr;
-      if (attempt < maxRetries) {
-        const delay = backoffDelay(attempt);
-        console.error(`${name}: ${lastErr.message}, retry in ${delay}ms (${attempt + 1}/${maxRetries})`);
-        await new Promise(r => setTimeout(r, delay));
-      }
-    }
-  }
-  throw lastErr ?? new Error("Request failed");
-}
-
-/** Truncate body text to a manageable size for inclusion in error messages. */
-function truncateBody(body: string, max = 300): string {
-  if (body.length <= max) return body;
-  return body.slice(0, max) + `… (truncated, ${body.length} chars total)`;
+  // DOL's opt-in means a 204 or a concrete row collection, according to its API contract.
+  if (expectDataArray && !Array.isArray(envelope.data)) throw new HttpFailure("unexpected upstream JSON shape");
 }
 
 // ─── Client Factory ──────────────────────────────────────────────────
@@ -586,7 +235,7 @@ export function createClient(config: ClientConfig): ApiClient {
     timeoutMs = 30_000,
     maxRetries: configMaxRetries = 2,
     checkError,
-    emptyBodyAsNull = false,
+    emptyBodyAsNull = false, validateResponse, onResponse,
   } = config;
 
   const rl = config.rateLimit ?? { perSecond: 5, burst: 10 };
@@ -641,7 +290,8 @@ export function createClient(config: ClientConfig): ApiClient {
     }
 
     const p = path.startsWith("/") ? path : `/${path}`;
-    return parts.length ? `${baseUrl}${p}?${parts.join("&")}` : `${baseUrl}${p}`;
+    const target = `${baseUrl}${p}`;
+    return parts.length ? `${target}${target.includes("?") ? "&" : "?"}${parts.join("&")}` : target;
   }
 
   function buildHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -652,64 +302,104 @@ export function createClient(config: ClientConfig): ApiClient {
     return h;
   }
 
-  async function request<T>(url: string, init?: RequestInit, responseType: "json" | "text" = "json"): Promise<T> {
-    // Check cache (keyed by URL + body + response type so JSON and text never collide)
-    const cacheKey = `${url}|${init?.body ?? ""}|${responseType}`;
-    const cached = cache.get(cacheKey);
+  async function request<T>(url: string, init: RequestInit = {}, responseType: "json" | "text" = "json"): Promise<T> {
+    const method = init.method ?? "GET";
+    const headers = new Headers(init.headers);
+    let target: URL;
+    try { target = new URL(url); } catch { throw new Error(`${name}: invalid upstream destination`); }
+    const body = typeof init.body === "string" ? init.body : "";
+    const authenticated = !!auth && Object.keys(resolveAuthParams()).length > 0;
+    const sensitive = authenticated || [...target.searchParams.keys(), ...headers.keys()].some(key => SENSITIVE_FIELD.test(key))
+      || !!target.username || !!target.password || (headers.get("user-agent")?.includes("@") ?? false)
+      || (!!body && hasSensitiveFields(JSON.parse(body)));
+    const key = digest(JSON.stringify([url, method, [...headers.entries()], body, responseType]));
+    const version = cache.version();
+    const cached = cache.get(key, version);
     if (cached !== undefined) return cached as T;
 
-    const res = await fetchRetry(url, init, timeoutMs, limiter, name, configMaxRetries);
+    const maxRetries = Number.isInteger(configMaxRetries) ? Math.min(2, Math.max(0, configMaxRetries)) : 2;
+    const maximum = byteLimit(process.env.FEDPIPE_MAX_BODY_BYTES, MAX_BODY_BYTES);
+    for (let attempt = 0; ; attempt++) {
+      await limiter.acquire();
+      let delay = 0;
+      try {
+        const outcome = await withDeadline(timeoutMs, async signal => {
+          const response = await fetchPublic(url, init, signal);
+          const { status } = response;
+          if (RETRYABLE.has(status) && attempt < maxRetries) {
+            const wait = retryDelay(response.headers.get("retry-after"), attempt);
+            if (wait <= MAX_RETRY_WAIT_MS) {
+              discardBody(response);
+              return { wait };
+            }
+          }
+          if (!response.ok || status === 206) {
+            let detail = status === 403 ? " (Access Denied)" : "";
+            if (status === 404 && name === "fda") {
+              // openFDA uses this exact error envelope to signal a valid empty search.
+              try {
+                const raw = await readBody(response, Math.min(maximum, 8192), signal);
+                const apiError = JSON.parse(raw.toString("utf8"))?.error;
+                if (apiError?.code === "NOT_FOUND" && /^No matches found\.?$/i.test(apiError.message)) detail = " (NOT_FOUND)";
+              } catch { /* keep the HTTP error */ }
+            } else {
+              discardBody(response);
+            }
+            if ([400, 401, 403].includes(status) && auth && !hasAuth()) {
+              const vars = Object.values(auth.envParams).join(", ");
+              throw new HttpFailure(`API key required (HTTP ${status}). Set ${vars} in the environment or MCP config.`);
+            }
+            throw new HttpFailure(`HTTP ${status}${detail}`);
+          }
 
-    if (!res.ok) {
-      const body = await textWithTimeout(res, timeoutMs, name);
-
-      // Friendly error for auth failures when no credentials are configured
-      // 400 included: query-param-auth APIs (EPA AQS) report missing key/email as a 400.
-      if ((res.status === 400 || res.status === 401 || res.status === 403) && auth && !hasAuth()) {
-        const envVars = Object.values(auth.envParams).join(", ");
-        throw new Error(
-          `${name}: API key required (HTTP ${res.status}). ` +
-          `Set the ${envVars} environment variable(s) in your .env file or MCP config.`,
-        );
+          const raw = await readBody(response, maximum, signal);
+          const text = raw.toString("utf8");
+          let data: unknown = text;
+          if (responseType === "json") {
+            if (status === 204 && emptyBodyAsNull && !text) {
+              data = null;
+            } else {
+              try { data = JSON.parse(text); } catch {
+                throw new HttpFailure(`HTTP ${status} but the body is not valid JSON (${raw.length} bytes)`);
+              }
+              checkJsonEnvelope(data, emptyBodyAsNull);
+              if (checkError) {
+                let reported: string | null;
+                try { reported = checkError(data); } catch { throw new HttpFailure("unexpected upstream JSON shape"); }
+                if (reported) throw new HttpFailure("upstream API reported an error");
+              }
+            }
+          } else if (!text.trim()) {
+            throw new HttpFailure("empty upstream response body");
+          }
+          if (validateResponse) {
+            let valid = false;
+            try { valid = validateResponse(data, target.pathname); } catch { /* reject an unrecognized shape */ }
+            if (!valid) throw new HttpFailure("unexpected upstream response shape");
+          }
+          if (onResponse) {
+            try {
+              onResponse({ origin: target.origin, method, status, fetchedAt: new Date().toISOString(), sha256: digest(raw) });
+            } catch {
+              throw new HttpFailure("response provenance callback failed");
+            }
+          }
+          return { data };
+        });
+        if ("data" in outcome) {
+          const data = outcome.data;
+          cache.set(key, version, data, !sensitive && !hasSensitiveFields(data));
+          return data as T;
+        }
+        delay = outcome.wait!;
+      } catch (error) {
+        if (error instanceof HttpFailure || attempt >= maxRetries) {
+          throw new Error(`${name}: ${error instanceof HttpFailure ? error.message : "upstream network request failed"}`);
+        }
+        delay = retryDelay(null, attempt);
       }
-
-      throw new Error(`${name}: HTTP ${res.status} — ${truncateBody(body || res.statusText)}`);
+      await new Promise(resolve => setTimeout(resolve, delay));
     }
-
-    if (responseType === "text") {
-      const text = await textWithTimeout(res, timeoutMs, name);
-      cache.set(cacheKey, text);
-      return text as T;
-    }
-
-    let data: unknown;
-    const raw = await textWithTimeout(res, timeoutMs, name);
-    if (emptyBodyAsNull && (res.status === 204 || raw.trim() === "")) {
-      // DOL returns a bare 204 when a filter matches nothing. Treat that, or
-      // any successful empty body, as no rows rather than a JSON parse error.
-      cache.set(cacheKey, null);
-      return null as T;
-    }
-    try {
-      data = JSON.parse(raw);
-    } catch {
-      // Some APIs (BEA) answer HTTP 200 with an empty or non-JSON body when
-      // the key is missing — surface what happened instead of a bare
-      // "Unexpected end of JSON input".
-      const keyHint = auth && !hasAuth()
-        ? ` Note: ${Object.values(auth.envParams).join(", ")} is not set in env — this API likely requires it.`
-        : "";
-      throw new Error(`${name}: HTTP ${res.status} but the body is not valid JSON (${raw.length} bytes).${keyHint} Body: ${truncateBody(raw) || "(empty)"}`);
-    }
-
-    // Check for API-level errors in body
-    if (checkError) {
-      const err = checkError(data);
-      if (err) throw new Error(`${name}: ${err}`);
-    }
-
-    cache.set(cacheKey, data);
-    return data as T;
   }
 
   return {

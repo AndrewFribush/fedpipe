@@ -14,9 +14,9 @@
  * Source: {@link https://www.irs.gov/charities-non-profits/exempt-organizations-business-master-file-extract-eo-bmf}
  */
 
-import { existsSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { bulkCacheDir, openSqlite, csvRecords, type SqliteDb } from "../../shared/bulk.js";
+import { bulkCacheDir, bulkDownload, bulkSourceDate, ensureBulkDb, literalLike, csvRecords, requireColumns, normalizeEin, type BulkStatus, type SqliteDb } from "../../shared/bulk.js";
 
 // The six regional CSV extracts (headers identical across all of them).
 const FILES = ["eo1", "eo2", "eo3", "eo4", "eo_pr", "eo_xx"];
@@ -62,28 +62,27 @@ const dbFile = () => join(cacheDir(), "eo_bmf.db");
 
 // ─── Ingest ──────────────────────────────────────────────────────────
 
-async function buildDb(dbPath: string, lastModified: string): Promise<void> {
-  const tmp = `${dbPath}.tmp-${process.pid}`;
-  if (existsSync(tmp)) rmSync(tmp, { force: true });
-  const db = await openSqlite(tmp);
+async function buildDb(db: SqliteDb) {
   const cols = Object.keys(COLUMNS);
-  db.exec("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;");
-  db.exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);");
   db.exec(`CREATE TABLE orgs(${cols.map(c => `${c} TEXT`).join(", ")});`);
   const insert = db.prepare(`INSERT INTO orgs(${cols.join(",")}) VALUES(${cols.map(() => "?").join(",")})`);
 
   let count = 0;
+  let lastModified = "";
   db.exec("BEGIN");
   for (const f of FILES) {
-    const res = await fetch(fileUrl(f));
-    if (!res.ok) throw new Error(`exempt-orgs: download failed (HTTP ${res.status}) for ${f}.csv`);
-    const gen = csvRecords(await res.text());
-    const header = gen.next();
-    if (header.done) continue;
+    const download = await bulkDownload(fileUrl(f));
+    if (f === FILES[0]) lastModified = download.lastModified;
+    const gen = csvRecords(download.buffer.toString("utf8"));
+    const header = gen.next().value as string[] | undefined;
+    requireColumns(header?.map(name => name.trim()), ["EIN", "NAME", "STATE"]);
     const idx: Record<string, number> = {};
-    (header.value as string[]).forEach((name, i) => { idx[name.trim()] = i; });
+    header!.forEach((name, i) => { idx[name.trim()] = i; });
     const picks = Object.values(COLUMNS).map(src => idx[src] ?? -1);
     for (const rec of gen) {
+      if (rec.length !== header!.length || !/^\d{9}$/.test(rec[idx.EIN].trim())) {
+        throw new Error("exempt-orgs: unexpected CSV row");
+      }
       insert.run(...picks.map(i => (i >= 0 ? (rec[i] ?? "").trim() : "")));
       count++;
     }
@@ -91,30 +90,11 @@ async function buildDb(dbPath: string, lastModified: string): Promise<void> {
   db.exec("COMMIT");
   db.exec("CREATE INDEX idx_ein ON orgs(ein);");
   db.exec("CREATE INDEX idx_name ON orgs(name);");
-  db.prepare("INSERT INTO meta(key,value) VALUES('last_modified',?),('row_count',?),('built_at',?)")
-    .run(lastModified, String(count), new Date().toISOString());
-  db.close();
-  renameSync(tmp, dbPath);
+  return { rowCount: count, lastModified };
 }
 
-async function ensureDb(): Promise<SqliteDb> {
-  const dbPath = dbFile();
-  let lastModified = "";
-  try {
-    const head = await fetch(fileUrl("eo1"), { method: "HEAD" });
-    lastModified = head.headers.get("last-modified") ?? "";
-  } catch { /* fall back to whatever DB exists */ }
-
-  if (existsSync(dbPath) && statSync(dbPath).size > 0) {
-    const db = await openSqlite(dbPath);
-    try {
-      const stored = db.prepare("SELECT value FROM meta WHERE key='last_modified'").get()?.value ?? "";
-      if (!lastModified || stored === lastModified) return db;
-    } catch { /* rebuild */ }
-    db.close();
-  }
-  await buildDb(dbPath, lastModified);
-  return openSqlite(dbPath);
+async function ensureDb() {
+  return ensureBulkDb({ path: dbFile(), check: () => bulkSourceDate(fileUrl("eo1")), build: buildDb });
 }
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -158,48 +138,48 @@ export async function searchOrgs(params: {
   nteePrefix?: string;
   ein?: string;
   limit?: number;
-}): Promise<{ rows: ExemptOrg[]; total: number }> {
-  const db = await ensureDb();
+}): Promise<BulkStatus & { rows: ExemptOrg[]; total: number }> {
+  const { db, status } = await ensureDb();
   try {
     const where: string[] = [];
     const args: unknown[] = [];
-    if (params.ein) { where.push("ein = ?"); args.push(params.ein.replace(/\D/g, "")); }
-    if (params.name) { where.push("name LIKE ?"); args.push(`%${params.name.toUpperCase()}%`); }
+    if (params.ein) { where.push("ein = ?"); args.push(normalizeEin(params.ein)); }
+    if (params.name) { where.push("name LIKE ? ESCAPE '!'"); args.push(`%${literalLike(params.name.toUpperCase())}%`); }
     if (params.state) { where.push("state = ?"); args.push(params.state.toUpperCase()); }
     if (params.subsection) { where.push("subsection = ?"); args.push(params.subsection.padStart(2, "0")); }
-    if (params.nteePrefix) { where.push("ntee_cd LIKE ?"); args.push(`${params.nteePrefix.toUpperCase()}%`); }
-    if (!where.length) return { rows: [], total: 0 };
+    if (params.nteePrefix) { where.push("ntee_cd LIKE ? ESCAPE '!'"); args.push(`${literalLike(params.nteePrefix.toUpperCase())}%`); }
+    if (!where.length) return { ...status, rows: [], total: 0 };
     const clause = `WHERE ${where.join(" AND ")}`;
     const total = Number(db.prepare(`SELECT COUNT(*) n FROM orgs ${clause}`).get(...args)?.n ?? 0);
     const limit = Math.min(params.limit ?? 20, 100);
     const rows = db.prepare(`SELECT * FROM orgs ${clause} ORDER BY CAST(revenue_amt AS INTEGER) DESC LIMIT ?`).all(...args, limit).map(toOrg);
-    return { rows, total };
+    return { ...status, rows, total };
   } finally {
     db.close();
   }
 }
 
 /** Look up one organization by EIN. */
-export async function getOrg(ein: string): Promise<ExemptOrg | null> {
-  const db = await ensureDb();
+export async function getOrg(ein: string): Promise<(ExemptOrg & BulkStatus) | null> {
+  const { data, status } = await findOrg(ein);
+  return data ? { ...data, ...status } : null;
+}
+
+export async function findOrg(ein: string): Promise<{ data: ExemptOrg | null; status: BulkStatus }> {
+  const { db, status } = await ensureDb();
   try {
-    const row = db.prepare("SELECT * FROM orgs WHERE ein = ?").get(ein.replace(/\D/g, ""));
-    return row ? toOrg(row) : null;
+    const row = db.prepare("SELECT * FROM orgs WHERE ein = ?").get(normalizeEin(ein));
+    return { data: row ? toOrg(row) : null, status };
   } finally {
     db.close();
   }
 }
 
 /** Dataset status. */
-export async function datasetInfo(): Promise<{ rowCount: number; sourceLastModified: string; builtAt: string }> {
-  const db = await ensureDb();
-  try {
-    const meta: Record<string, string> = {};
-    for (const r of db.prepare("SELECT key,value FROM meta").all()) meta[r.key] = r.value;
-    return { rowCount: Number(meta.row_count ?? 0), sourceLastModified: meta.last_modified ?? "", builtAt: meta.built_at ?? "" };
-  } finally {
-    db.close();
-  }
+export async function datasetInfo(): Promise<BulkStatus> {
+  const { db, status } = await ensureDb();
+  db.close();
+  return status;
 }
 
 /** Delete the local EO BMF database, forcing a fresh download next query. */
