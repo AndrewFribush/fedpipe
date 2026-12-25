@@ -16,6 +16,7 @@ import {
   VIOLATION_TYPES,
   DATASETS,
 } from "./sdk.js";
+import { keysEnum, describeEnum } from "../../shared/enum-utils.js";
 import { tableResponse, emptyResponse } from "../../shared/response.js";
 
 export const tools: Tool<any, any>[] = [
@@ -52,13 +53,13 @@ export const tools: Tool<any, any>[] = [
     name: "dol_osha_violations",
     description:
       "Search OSHA violations found during workplace inspections.\n" +
-      "Violation types: S=Serious, W=Willful, R=Repeat, O=Other, U=Unclassified, F=Failure to abate.\n" +
+      `Violation types: ${describeEnum(VIOLATION_TYPES)}.\n` +
       "Returns standard cited, penalty amounts (initial and current), abatement status.\n" +
       "Link to inspections via activity_nr.",
     annotations: { title: "DOL: OSHA Violations", readOnlyHint: true },
     parameters: z.object({
       activity_nr: z.number().int().optional().describe("Inspection activity number (links to specific inspection)"),
-      viol_type: z.enum(["S", "W", "R", "O"]).optional().describe("Violation type: S=Serious, W=Willful, R=Repeat, O=Other"),
+      viol_type: z.enum(keysEnum(VIOLATION_TYPES)).optional().describe(`Violation type: ${describeEnum(VIOLATION_TYPES)}`),
       standard: z.string().optional().describe("OSHA standard cited: '19100147' (control of hazardous energy)"),
       sort_by: z.string().optional().describe("Field to sort by: 'issuance_date' (default), 'current_penalty'"),
       sort_order: z.enum(["desc", "asc"]).optional().describe("Sort direction (default: desc)"),

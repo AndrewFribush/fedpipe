@@ -89,12 +89,14 @@ export const tools: Tool<any, any>[] = [
       const years = allYears.slice(0, args.years);
       const { current: filings, uncertainPeriods, superseded } = currentFilings(org.filings.filter(f => years.includes(f.year)));
       const latest = filings[0];
-      const multipleLatest = latest && filings.filter(f => f.year === latest.year).length > 1;
+      const multipleLatest = latest && filings.filter(f => (f.taxPeriod ?? f.year) === (latest.taxPeriod ?? latest.year)).length > 1;
+      const pdfOnlyCount = filings.filter(f => f.hasFinancialExtract === false).length;
       const type = org.subsection != null ? (SUBSECTIONS[org.subsection] ?? `501(c)(${org.subsection})`) : "unknown type";
       return recordResponse(
-        `${org.name} (${type}, EIN ${org.ein}). Showing ${years.length} of ${allYears.length} tax years with e-file extracts.` +
+        `${org.name} (${type}, EIN ${org.ein}). Showing ${years.length} of ${allYears.length} tax years with available filings.` +
+          (pdfOnlyCount ? ` ${pdfOnlyCount} filed PDF(s) lack financial extracts.` : "") +
           (latest?.totalRevenue != null && !multipleLatest
-            ? ` FY${latest.year}: revenue ${fmtUsd(latest.totalRevenue)}` +
+            ? ` ${latest.taxPeriod ? `Fiscal period ${latest.taxPeriod}` : `FY${latest.year}`}: revenue ${fmtUsd(latest.totalRevenue)}` +
               (latest.totalExpenses == null ? "" : `, expenses ${fmtUsd(latest.totalExpenses)}`) +
               (latest.totalAssets == null ? "" : `, assets ${fmtUsd(latest.totalAssets)}`) + "."
             : "") +
@@ -110,10 +112,13 @@ export const tools: Tool<any, any>[] = [
           taxYearsAvailable: allYears.length,
           uncertainPeriods,
           supersededFilings: superseded,
+          pdfOnlyFilingsReturned: pdfOnlyCount,
+          financialUnit: "USD",
           filings: filings.map(f => ({
             year: f.year,
             taxPeriod: f.taxPeriod,
             filed: f.filed,
+            hasFinancialExtract: f.hasFinancialExtract,
             form: f.formType,
             revenue: fmtUsd(f.totalRevenue),
             expenses: fmtUsd(f.totalExpenses),

@@ -11,11 +11,37 @@ import {
   getSummary,
   getDeposits,
   getHistory,
-  DATASETS,
-  INSTITUTION_FIELDS,
-  FILTER_EXAMPLES,
+  type FdicApiResponse,
 } from "./sdk.js";
 import { tableResponse, emptyResponse } from "../../shared/response.js";
+
+function fdicPage(
+  data: FdicApiResponse<object>,
+  args: { filters?: string; offset?: number; limit: number },
+  label: string,
+  scope: { unit: string; period: string; moneyUnit?: string; yearFilterApplied?: boolean },
+): string {
+  const rows = data.data.map(row => row.data);
+  const total = data.meta?.total;
+  const offset = args.offset ?? 0;
+  const end = offset + rows.length;
+  const hasMore = total === undefined ? rows.length === args.limit : end < total;
+  const meta = {
+    ...scope, filters: args.filters, total, offset, limit: args.limit, returnedCount: rows.length,
+    nextOffset: hasMore && rows.length ? end : undefined, hasMore, totals: data.totals,
+  };
+  const unit = scope.unit;
+  const matched = total === undefined ? "" : `${total.toLocaleString()} matching ${unit}, `;
+  const period = `Period: ${scope.period}.`;
+  if (!rows.length) {
+    const matches = total === undefined ? "" : ` Of ${total.toLocaleString()} overall matches, this page contains none.`;
+    return emptyResponse(`${label}: no ${unit} returned at offset ${offset}.${matches} ${period}`, meta);
+  }
+  return tableResponse(
+    `${label}: ${matched}showing ${rows.length}. ${period}` + (scope.moneyUnit ? ` Monetary values: ${scope.moneyUnit}.` : ""),
+    { rows, total, meta },
+  );
+}
 
 export const tools: Tool<any, any>[] = [
   {
@@ -32,18 +58,12 @@ export const tools: Tool<any, any>[] = [
       fields: z.string().optional().describe("Comma-separated fields to return: 'INSTNAME,STALP,ASSET,DEP,NETINC'"),
       sort_by: z.string().optional().describe("Sort field: 'ASSET', 'DEP', 'INSTNAME', 'NETINC'"),
       sort_order: z.enum(["ASC", "DESC"]).optional().describe("Sort direction"),
-      limit: z.number().int().max(100).default(25).describe("Max results (default 25, max 100)"),
-      offset: z.number().int().optional().describe("Pagination offset"),
+      limit: z.number().int().positive().max(100).default(25).describe("Max results (default 25, max 100)"),
+      offset: z.number().int().nonnegative().optional().describe("Pagination offset"),
     }),
     execute: async (args) => {
       const data = await searchInstitutions(args);
-      const total = data.meta?.total ?? 0;
-      const records = data.data?.map(d => d.data) ?? [];
-      if (!records.length) return emptyResponse("No institutions found matching the criteria.");
-      return tableResponse(
-        `FDIC institutions: ${total.toLocaleString()} total matches, showing ${Math.min(records.length, 50)}`,
-        { rows: records, total },
-      );
+      return fdicPage(data, args, "FDIC institutions", { unit: "institutions", period: "institution records as supplied by FDIC", moneyUnit: "thousands of USD" });
     },
   },
 
@@ -58,18 +78,12 @@ export const tools: Tool<any, any>[] = [
       filters: z.string().optional().describe("Lucene-style filter: 'PSTALP:\"GA\"', 'FAILDATE:[2008-01-01 TO 2010-12-31]'"),
       sort_by: z.string().optional().describe("Sort field: 'FAILDATE' (default), 'COST', 'QBFASSET'"),
       sort_order: z.enum(["ASC", "DESC"]).optional().describe("Sort direction"),
-      limit: z.number().int().max(100).default(25).describe("Max results (default 25, max 100)"),
-      offset: z.number().int().optional().describe("Pagination offset"),
+      limit: z.number().int().positive().max(100).default(25).describe("Max results (default 25, max 100)"),
+      offset: z.number().int().nonnegative().optional().describe("Pagination offset"),
     }),
     execute: async (args) => {
       const data = await getBankFailures(args);
-      const total = data.meta?.total ?? 0;
-      const records = data.data?.map(d => d.data) ?? [];
-      if (!records.length) return emptyResponse("No bank failures found matching the criteria.");
-      return tableResponse(
-        `FDIC bank failures: ${total.toLocaleString()} total matches, showing ${Math.min(records.length, 50)}`,
-        { rows: records, total },
-      );
+      return fdicPage(data, args, "FDIC bank failures", { unit: "bank failures", period: "source history since 1934, subject to filters" });
     },
   },
 
@@ -86,18 +100,12 @@ export const tools: Tool<any, any>[] = [
       fields: z.string().optional().describe("Comma-separated fields. Default: a compact set. Override to widen, e.g. 'CERT,INSTNAME,REPDTE,ASSET,DEP,NETINC,ROA,ROE,LNLSNET'"),
       sort_by: z.string().optional().describe("Sort field: 'REPDTE' (default), 'ASSET', 'NETINC'"),
       sort_order: z.enum(["ASC", "DESC"]).optional().describe("Sort direction"),
-      limit: z.number().int().max(100).default(25).describe("Max results (default 25)"),
-      offset: z.number().int().optional().describe("Pagination offset"),
+      limit: z.number().int().positive().max(100).default(25).describe("Max results (default 25)"),
+      offset: z.number().int().nonnegative().optional().describe("Pagination offset"),
     }),
     execute: async (args) => {
       const data = await getFinancials(args);
-      const total = data.meta?.total ?? 0;
-      const records = data.data?.map(d => d.data) ?? [];
-      if (!records.length) return emptyResponse("No financial data found matching the criteria.");
-      return tableResponse(
-        `FDIC financial records: ${total.toLocaleString()} total, showing ${Math.min(records.length, 50)}. Dollar values in thousands.`,
-        { rows: records, total },
-      );
+      return fdicPage(data, args, "FDIC financial records", { unit: "quarterly institution records", period: "available reporting quarters, subject to filters", moneyUnit: "thousands of USD" });
     },
   },
 
@@ -113,18 +121,12 @@ export const tools: Tool<any, any>[] = [
       fields: z.string().optional().describe("Comma-separated fields to return. Default: a compact summary set. Pass your own (e.g. 'YEAR,STNAME,ASSET,DEP,NETINC,SAVINGS') to override."),
       sort_by: z.string().optional().describe("Sort field"),
       sort_order: z.enum(["ASC", "DESC"]).optional().describe("Sort direction"),
-      limit: z.number().int().max(100).default(25).describe("Max results (default 25)"),
-      offset: z.number().int().optional().describe("Pagination offset"),
+      limit: z.number().int().positive().max(100).default(25).describe("Max results (default 25)"),
+      offset: z.number().int().nonnegative().optional().describe("Pagination offset"),
     }),
     execute: async (args) => {
       const data = await getSummary(args);
-      const total = data.meta?.total ?? 0;
-      const records = data.data?.map(d => d.data) ?? [];
-      if (!records.length) return emptyResponse("No summary data found matching the criteria.");
-      return tableResponse(
-        `FDIC banking summary: ${total.toLocaleString()} records, showing ${Math.min(records.length, 50)}`,
-        { rows: records, total, meta: data.totals ? { totals: data.totals } : undefined },
-      );
+      return fdicPage(data, args, "FDIC banking summary", { unit: "summary records", period: "available reporting years, subject to filters" });
     },
   },
 
@@ -132,25 +134,22 @@ export const tools: Tool<any, any>[] = [
     name: "fdic_deposits",
     description:
       "Get Summary of Deposits — branch-level deposit data from annual survey (June 30).\n" +
-      "Shows deposit amounts at each bank branch. Filter by state or institution.\n" +
+      "Each row describes one branch in one survey year. Use YEAR to select a survey year.\n" +
       "Useful for market share analysis and banking access by geography.",
     annotations: { title: "FDIC: Summary of Deposits", readOnlyHint: true },
     parameters: z.object({
-      filters: z.string().optional().describe("Filter: 'STALP:\"NY\"', 'CERT:3511', 'CITY:\"New York\"'"),
+      filters: z.string().optional().describe("Filter: 'STALP:\"NY\"', 'CERT:3511 AND YEAR:2025'"),
       sort_by: z.string().optional().describe("Sort field: 'DEPSUMBR' (branch deposits), 'INSTNAME'"),
       sort_order: z.enum(["ASC", "DESC"]).optional().describe("Sort direction"),
-      limit: z.number().int().max(100).default(25).describe("Max results (default 25)"),
-      offset: z.number().int().optional().describe("Pagination offset"),
+      limit: z.number().int().positive().max(100).default(25).describe("Max results (default 25)"),
+      offset: z.number().int().nonnegative().optional().describe("Pagination offset"),
     }),
     execute: async (args) => {
       const data = await getDeposits(args);
-      const total = data.meta?.total ?? 0;
-      const records = data.data?.map(d => d.data) ?? [];
-      if (!records.length) return emptyResponse("No deposit data found matching the criteria.");
-      return tableResponse(
-        `FDIC branch deposits: ${total.toLocaleString()} total branches, showing ${Math.min(records.length, 50)}`,
-        { rows: records, total },
-      );
+      const unquotedFilters = (args.filters ?? "").replace(/"(?:\\.|[^"\\])*"/g, '""');
+      const yearFilterApplied = /(?:^|[\s(])YEAR\s*:/i.test(unquotedFilters);
+      const period = yearFilterApplied ? "June 30 surveys subject to the supplied YEAR filter" : "historical June 30 surveys across available years";
+      return fdicPage(data, args, "FDIC branch deposits", { unit: "branch-year records", period, yearFilterApplied, moneyUnit: "thousands of USD" });
     },
   },
 
@@ -164,18 +163,12 @@ export const tools: Tool<any, any>[] = [
       filters: z.string().optional().describe("Filter: 'CERT:3511', 'PSTALP:\"CA\"'"),
       sort_by: z.string().optional().describe("Sort field: 'EFFDATE' (effective date)"),
       sort_order: z.enum(["ASC", "DESC"]).optional().describe("Sort direction"),
-      limit: z.number().int().max(100).default(25).describe("Max results (default 25)"),
-      offset: z.number().int().optional().describe("Pagination offset"),
+      limit: z.number().int().positive().max(100).default(25).describe("Max results (default 25)"),
+      offset: z.number().int().nonnegative().optional().describe("Pagination offset"),
     }),
     execute: async (args) => {
       const data = await getHistory(args);
-      const total = data.meta?.total ?? 0;
-      const records = data.data?.map(d => d.data) ?? [];
-      if (!records.length) return emptyResponse("No history events found matching the criteria.");
-      return tableResponse(
-        `FDIC institution history: ${total.toLocaleString()} events, showing ${Math.min(records.length, 50)}`,
-        { rows: records, total },
-      );
+      return fdicPage(data, args, "FDIC institution history", { unit: "institution events", period: "available event dates, subject to filters" });
     },
   },
 ];

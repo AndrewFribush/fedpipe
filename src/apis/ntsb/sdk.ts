@@ -44,7 +44,9 @@ function normReg(raw: unknown): string {
 }
 
 const cacheDir = () => bulkCacheDir("ntsb");
-const dbFile = () => join(cacheDir(), "accidents.db");
+// Older indexes stored missing injury counts as zero. Rebuild from the source
+// so recorded zeros remain distinguishable from missing values.
+const dbFile = () => join(cacheDir(), "accidents-v2.db");
 
 // ─── Ingest ──────────────────────────────────────────────────────────
 
@@ -71,7 +73,11 @@ async function buildDb(db: SqliteDb) {
     n_number,make,model,category,damage,far_part) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
 
   const asDate = (d: unknown) => (d instanceof Date ? d.toISOString().slice(0, 10) : d ? String(d).slice(0, 10) : "");
-  const num = (v: unknown) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
+  const num = (value: unknown) => {
+    if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
+  };
 
   db.exec("BEGIN");
   let count = 0;
@@ -102,6 +108,7 @@ async function buildDb(db: SqliteDb) {
   db.exec("COMMIT");
   db.exec("CREATE INDEX idx_n ON accidents(n_number);");
   db.exec("CREATE INDEX idx_make ON accidents(make);");
+  db.exec("CREATE INDEX idx_event ON accidents(ev_id);");
   return { rowCount: count, lastModified };
 }
 
@@ -131,6 +138,15 @@ export interface Accident {
   category: string | null;
   damage: string;
   farPart: string | null;
+}
+
+export type AccidentAircraft = Pick<Accident, "nNumber" | "make" | "model" | "category" | "damage" | "farPart">;
+
+/** Event with the aircraft that matched the query. Top-level aircraft fields
+ * describe the first matched aircraft for compatibility with existing callers.
+ */
+export interface AccidentEvent extends Accident {
+  matchedAircraft: AccidentAircraft[];
 }
 
 function toAccident(r: any): Accident {
@@ -178,7 +194,8 @@ export async function searchAccidents(params: {
   year?: number;
   fatalOnly?: boolean;
   limit?: number;
-}): Promise<BulkStatus & { rows: Accident[]; total: number }> {
+  offset?: number;
+}): Promise<BulkStatus & { rows: AccidentEvent[]; total: number }> {
   const { db, status } = await ensureDb();
   try {
     const where: string[] = [];
@@ -190,9 +207,30 @@ export async function searchAccidents(params: {
     if (params.fatalOnly) where.push("injury_level = 'fatal'");
     if (!where.length) return { ...status, rows: [], total: 0 };
     const clause = `WHERE ${where.join(" AND ")}`;
-    const total = Number(db.prepare(`SELECT COUNT(*) n FROM accidents ${clause}`).get(...args)?.n ?? 0);
+    const total = Number(db.prepare(`SELECT COUNT(DISTINCT ev_id) n FROM accidents ${clause}`).get(...args)?.n ?? 0);
     const limit = Math.min(params.limit ?? 20, 100);
-    const rows = db.prepare(`SELECT * FROM accidents ${clause} ORDER BY date DESC LIMIT ?`).all(...args, limit).map(toAccident);
+    const offset = params.offset ?? 0;
+    const matchedRows = db.prepare(`
+      WITH matched AS MATERIALIZED (SELECT rowid AS aircraft_row_id, * FROM accidents ${clause}),
+      page AS (
+        SELECT ev_id, MAX(date) AS event_date FROM matched
+        GROUP BY ev_id ORDER BY event_date DESC, ev_id LIMIT ? OFFSET ?
+      )
+      SELECT matched.* FROM page JOIN matched USING (ev_id)
+      ORDER BY page.event_date DESC, page.ev_id, matched.aircraft_row_id
+    `).all(...args, limit, offset);
+    const events = new Map<string, AccidentEvent>();
+    for (const row of matchedRows) {
+      const accident = toAccident(row);
+      let event = events.get(accident.eventId);
+      if (!event) {
+        event = { ...accident, matchedAircraft: [] };
+        events.set(accident.eventId, event);
+      }
+      const { nNumber, make, model, category, damage, farPart } = accident;
+      event.matchedAircraft.push({ nNumber, make, model, category, damage, farPart });
+    }
+    const rows = [...events.values()];
     return { ...status, rows, total };
   } finally {
     db.close();
@@ -211,6 +249,6 @@ export function clearCache(): void {
   let dir: string;
   try { dir = cacheDir(); } catch { return; }
   try {
-    for (const f of readdirSync(dir)) if (/^accidents\.db(\.tmp-\d+)?$/.test(f)) rmSync(join(dir, f), { force: true });
+    for (const f of readdirSync(dir)) if (/^accidents(?:-v2)?\.db(\.tmp-\d+)?$/.test(f)) rmSync(join(dir, f), { force: true });
   } catch { /* nothing to clear */ }
 }

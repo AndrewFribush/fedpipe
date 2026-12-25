@@ -21,6 +21,7 @@ import {
   getBillTextVersions,
   getBillTitles,
   getBillCosponsors,
+  tallyCosponsorParties,
   getMemberDetails,
   searchAmendments,
   getAmendmentDetails,
@@ -194,23 +195,29 @@ function stripHtml(html: string | null | undefined): string | null {
     .replace(/\n{3,}/g, "\n\n").trim();
 }
 
+function countVoting(positions: (string | undefined)[]): number {
+  return positions.filter(position => {
+    const normalized = position?.trim().toLowerCase();
+    return normalized && normalized !== "not voting" && normalized !== "?";
+  }).length;
+}
+
 export const tools: Tool<any, any>[] = [
   {
     name: "congress_search_bills",
     description:
       "List bills in Congress, optionally filtered by congress number or bill type. " +
       "Returns bill number, title, sponsor, latest action, and status.\n\n" +
-      "NOTE: 'query' matches against titles of only the ~250 most recently updated bills " +
-      "(the API has no text search) — for real full-text search across legislation use govinfo_search.\n\n" +
+      "The query scans up to 250 titles in source order. For full-text legislative search, use govinfo_search.\n\n" +
       "Congress numbers: 118th (2023-2024), 119th (2025-2026), 117th (2021-2022).\n" +
       "Bill types: hr (House), s (Senate), hjres, sjres, hconres, sconres, hres, sres",
     annotations: { title: "Congress: Search Bills", readOnlyHint: true },
     parameters: z.object({
-      query: z.string().optional().describe("Keyword/text search across bill titles and summaries (e.g., 'infrastructure', 'tax reform', 'climate')"),
+      query: z.string().optional().describe("Keyword search across up to 250 bill titles starting at offset (e.g., 'infrastructure', 'tax reform', 'climate')"),
       congress: z.number().int().optional().describe("Congress number (e.g., 119 for 2025-2026, 118 for 2023-2024). Omit to list bills across all congresses"),
-      bill_type: z.enum(keysEnum(BILL_TYPES)).optional().describe("Bill type"),
+      bill_type: z.enum(keysEnum(BILL_TYPES)).optional().describe("Bill type (requires congress)"),
       limit: z.number().int().positive().max(250).default(20).describe("Max results (default: 20)"),
-      offset: z.number().int().optional().describe("Results offset for pagination (default: 0)"),
+      offset: z.number().int().nonnegative().optional().describe("Source offset for pagination (default: 0)"),
       fromDateTime: z.string().optional().describe("Filter by update date from this timestamp. Format: YYYY-MM-DDT00:00:00Z"),
       toDateTime: z.string().optional().describe("Filter by update date to this timestamp. Format: YYYY-MM-DDT00:00:00Z"),
       sort: z.enum(["updateDate+asc", "updateDate+desc"]).optional().describe("Sort order. Value can be updateDate+asc or updateDate+desc (default: updateDate+desc)"),
@@ -218,14 +225,21 @@ export const tools: Tool<any, any>[] = [
     execute: async ({ query, congress, bill_type, limit, offset, fromDateTime, toDateTime, sort }) => {
       const data = await searchBills({ query, congress, bill_type, limit, offset, fromDateTime, toDateTime, sort });
       const bills = data.bills;
+      const meta = {
+        congress, billType: bill_type, fromDateTime, toDateTime,
+        offset: data.offset, nextOffset: data.nextOffset, limit,
+        scannedCount: data.scannedCount, matchedInScan: data.matchedInScan,
+        returnedCount: bills.length,
+      };
+      const scope = congress ? ` in the ${congress}th Congress` : " across all Congresses";
+      const scan = data.scannedCount === undefined ? "" : ` after checking ${data.scannedCount} titles from source offset ${data.offset}`;
+      const continuation = data.nextOffset === undefined ? "" : `. Continue at offset ${data.nextOffset}`;
       if (!bills.length) {
-        return emptyResponse(query
-          ? `No bills found matching "${query}" among the most recently updated bills. This tool only title-matches recent bills — use govinfo_search for full-text search across all legislation.`
-          : "No bills found.");
+        return emptyResponse(`No bills returned${scope}${scan}${continuation}.`, meta);
       }
       return listResponse(
-        `Bill search${query ? ` "${query}"` : ""}${congress ? ` (${congress}th Congress)` : ""}: ${bills.length} results`,
-        { items: bills.map(summarizeBill) },
+        `Bill search${query ? ` "${query}"` : ""}${scope}: ${bills.length} bills returned${scan}${continuation}`,
+        { items: bills.map(summarizeBill), total: data.total ?? data.matchedInScan, meta },
       );
     },
   },
@@ -242,7 +256,7 @@ export const tools: Tool<any, any>[] = [
       bill_number: z.number().int().describe("Bill number (e.g., 1, 25, 3076)"),
     }),
     execute: async ({ congress, bill_type, bill_number }) => {
-      const { bill, cosponsors, cosponsorPartyBreakdown } = await getBillDetails(congress, bill_type, bill_number);
+      const { bill, cosponsors, cosponsorPartyBreakdown, cosponsorTotal, cosponsorStatus } = await getBillDetails(congress, bill_type, bill_number);
       const sponsors = bill.sponsors;
       const sponsor = sponsors?.[0];
       return recordResponse(
@@ -259,8 +273,10 @@ export const tools: Tool<any, any>[] = [
             state: sponsor.state ?? null,
           } : null,
           cosponsors: {
-            total: cosponsors.length,
-            partyBreakdown: cosponsorPartyBreakdown,
+            total: cosponsorTotal,
+            status: cosponsorStatus,
+            counted: cosponsors.length,
+            partyBreakdown: cosponsorStatus === "unavailable" ? undefined : cosponsorPartyBreakdown,
           },
           policyArea: bill.policyArea?.name ?? null,
           latestAction: bill.latestAction ? { text: bill.latestAction.text, date: bill.latestAction.actionDate } : null,
@@ -280,7 +296,7 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "Congress: Search Members", readOnlyHint: true },
     parameters: z.object({
       congress: z.number().int().optional().describe("Congress number. When used with state+district, filters to that congress. Use alone to list all members of a congress."),
-      state: z.string().optional().describe("Two-letter state code to filter by, e.g. 'CA', 'TX'. Can be used alone or with district."),
+      state: z.string().optional().describe("Two-letter state code to filter by, e.g. 'CA', 'TX'. Can be used alone or with district. A congress and state together require district."),
       district: z.number().int().optional().describe("House district number (use with state). Returns all historical members for that seat."),
       currentMember: z.boolean().optional().describe("Filter by current member status. true = current members only, false = former only"),
       fromDateTime: z.string().optional().describe("Filter by update date start (YYYY-MM-DDT00:00:00Z)"),
@@ -290,13 +306,15 @@ export const tools: Tool<any, any>[] = [
     execute: async ({ congress, state, district, currentMember, fromDateTime, toDateTime, limit }) => {
       const data = await searchMembers({ congress, state, district, currentMember, fromDateTime, toDateTime, limit });
       const members = data.members;
-      if (!members.length) {
-        return emptyResponse("No members found.");
-      }
-      return listResponse(
-        `Members of Congress: ${members.length} results${state ? ` (${state.toUpperCase()})` : ""}`,
-        { items: members.map(summarizeMember) },
-      );
+      const scope = [congress ? `${congress}th Congress` : "all Congresses", state?.toUpperCase(), district === undefined ? undefined : `District ${district}`]
+        .filter(Boolean).join(", ");
+      const meta = {
+        congress, state, district, currentMember, fromDateTime, toDateTime, limit,
+        returnedCount: members.length, total: data.total,
+      };
+      const summary = `Members of Congress (${scope}): ${members.length} returned`;
+      if (!members.length) return emptyResponse(summary, meta);
+      return listResponse(summary, { items: members.map(summarizeMember), total: data.total, meta });
     },
   },
 
@@ -319,48 +337,54 @@ export const tools: Tool<any, any>[] = [
     }),
     execute: async ({ congress, session, year, vote_number, limit }) => {
       const data = await getHouseVotes({ congress, session, year, vote_number, limit });
-      const congressNum = congress ?? currentCongress();
+      const period = {
+        congress: data.congress, session: data.session, year: data.year, source: data.source,
+        congressApiFailed: data.congressApiFailed, memberLookupFailed: data.memberLookupFailed,
+      };
+      const periodLabel = `${data.congress}th Congress${data.session ? `, Session ${data.session} (${data.year})` : ""}`;
+      const memberFailure = data.memberLookupFailed ? ". Member lookup failed." : "";
 
-      // Specific vote with member breakdown
       if (data.members && data.partyTally) {
+        const totalVoting = countVoting(data.members.map(member => member.votePosition));
         return recordResponse(
-          `House Vote #${vote_number} (${congressNum}th Congress, Session ${session}): ${data.members.length} members voting`,
+          `House Vote #${vote_number} (${periodLabel}): ${totalVoting} members voting`,
           {
-            congress: congressNum,
-            session,
+            ...period,
             voteNumber: vote_number,
-            totalVoting: data.members.length,
+            totalVoting,
+            memberRecordCount: data.members.length,
             partyBreakdown: data.partyTally,
           },
         );
       }
 
-      // Specific vote without member breakdown (fallback)
       if (data.vote) {
         const v = data.vote;
         return recordResponse(
-          `House Vote #${vote_number} (${congressNum}th Congress): ${v.result ?? "Unknown result"}`,
+          `House Vote #${vote_number} (${periodLabel}): ${v.result ?? "Unknown result"}${memberFailure}`,
           {
-            congress: congressNum,
-            session,
+            ...period,
             voteNumber: vote_number,
             question: v.question ?? null,
             description: v.description ?? null,
             result: v.result ?? null,
             date: v.date ?? null,
             bill: v.bill ? { type: v.bill.type, number: v.bill.number } : null,
+            partyBreakdown: data.partyTally,
           },
         );
       }
 
-      // List of recent votes
       const votes = data.votes ?? [];
       if (!votes.length) {
-        return emptyResponse("No House votes found.");
+        const scope = `House vote search (${periodLabel})`;
+        return emptyResponse(data.congressApiFailed
+          ? `${scope}: Congress.gov failed and the Clerk returned no votes.`
+          : `${scope}: no votes returned.`, { ...period, limit });
       }
       return listResponse(
-        `House votes (${congressNum}th Congress${session ? `, Session ${session}` : ""}): ${votes.length} results`,
-        { items: votes.map(summarizeVote), meta: { congress: congressNum } },
+        `House votes (${periodLabel}): ${votes.length} votes returned`,
+        { items: votes.map(summarizeVote), meta: { ...period, limit } },
       );
     },
   },
@@ -387,9 +411,11 @@ export const tools: Tool<any, any>[] = [
       const sessionNum = session ?? (new Date().getFullYear() % 2 === 1 ? 1 : 2);
 
       // Specific vote with member breakdown
-      if (data.members && data.partyTally && data.vote) {
+      if (data.vote) {
+        const totalVoting = data.members ? countVoting(data.members.map(member => member.voteCast)) : undefined;
+        const breakdown = totalVoting === undefined ? "member breakdown unavailable" : `${totalVoting} senators voting`;
         return recordResponse(
-          `Senate Vote #${vote_number} (${congressNum}th Congress, Session ${sessionNum}): ${data.vote.result} — ${data.members.length} senators voting`,
+          `Senate Vote #${vote_number} (${congressNum}th Congress, Session ${sessionNum}): ${data.vote.result}, ${breakdown}`,
           {
             congress: congressNum,
             session: sessionNum,
@@ -402,7 +428,8 @@ export const tools: Tool<any, any>[] = [
             count: data.vote.count,
             document: data.vote.document ?? null,
             tieBreaker: data.vote.tieBreaker ?? null,
-            totalVoting: data.members.length,
+            totalVoting,
+            memberRecordCount: data.members?.length,
             partyBreakdown: data.partyTally,
           },
         );
@@ -411,7 +438,7 @@ export const tools: Tool<any, any>[] = [
       // List of recent votes
       const votes = data.votes ?? [];
       if (!votes.length) {
-        return emptyResponse("No Senate votes found.");
+        return emptyResponse(`No Senate votes found for the ${congressNum}th Congress, Session ${sessionNum}.`, { congress: congressNum, session: sessionNum, limit });
       }
       return listResponse(
         `Senate votes (${congressNum}th Congress, Session ${sessionNum}): ${votes.length} results`,
@@ -425,7 +452,7 @@ export const tools: Tool<any, any>[] = [
             issue: v.description,
             count: v.count,
           })),
-          meta: { congress: congressNum, session: sessionNum },
+          meta: { congress: congressNum, session: sessionNum, limit, returnedCount: votes.length },
         },
       );
     },
@@ -737,7 +764,7 @@ export const tools: Tool<any, any>[] = [
   {
     name: "congress_bill_cosponsors",
     description:
-      "Get the full list of cosponsors for a bill with party affiliation and sponsorship dates. " +
+      "Get a page of cosponsors for a bill with party affiliation and sponsorship dates. " +
       "Returns individual cosponsor details unlike congress_bill_details which only provides a party breakdown summary.",
     annotations: { title: "Congress: Bill Cosponsors", readOnlyHint: true },
     parameters: z.object({
@@ -745,21 +772,27 @@ export const tools: Tool<any, any>[] = [
       bill_type: z.enum(keysEnum(BILL_TYPES)).describe("Bill type"),
       bill_number: z.number().int().describe("Bill number"),
       limit: z.number().int().positive().max(250).default(250).describe("Max results (default: 250)"),
+      offset: z.number().int().nonnegative().optional().describe("Source offset (default: 0)"),
       sort: z.enum(["updateDate+asc", "updateDate+desc"]).optional().describe("Sort order. Value can be updateDate+asc or updateDate+desc"),
     }),
-    execute: async ({ congress, bill_type, bill_number, limit, sort }) => {
-      const data = await getBillCosponsors(congress, bill_type, bill_number, { limit, sort });
+    execute: async ({ congress, bill_type, bill_number, limit, sort, offset }) => {
+      const data = await getBillCosponsors(congress, bill_type, bill_number, { limit, sort, offset });
       const cosponsors = data.cosponsors;
+      const meta = {
+        totalCosponsors: data.total ?? (data.paginationKnown && data.offset === 0 && data.nextOffset === undefined ? cosponsors.length : undefined),
+        totalScope: data.total === undefined ? "returned page" : "source matches",
+        hasMore: data.paginationKnown ? data.nextOffset !== undefined : undefined,
+        offset: data.offset, nextOffset: data.nextOffset, limit,
+        returnedCount: cosponsors.length,
+        partyBreakdown: tallyCosponsorParties(cosponsors),
+        partyBreakdownScope: "returned page",
+      };
+      const label = `${bill_type.toUpperCase()} ${bill_number} (${congress}th Congress)`;
       if (!cosponsors.length) {
-        return emptyResponse(`No cosponsors found for ${bill_type.toUpperCase()} ${bill_number} (${congress}th Congress).`);
-      }
-      const partyBreakdown: Record<string, number> = {};
-      for (const c of cosponsors) {
-        const party = (c.party ?? "?") as string;
-        partyBreakdown[party] = (partyBreakdown[party] ?? 0) + 1;
+        return emptyResponse(`${label}: no cosponsors returned at offset ${data.offset}.`, meta);
       }
       return listResponse(
-        `${bill_type.toUpperCase()} ${bill_number} (${congress}th Congress): ${cosponsors.length} cosponsors`,
+        `${label}: ${cosponsors.length} cosponsors returned${data.total === undefined ? "" : ` of ${data.total}`}`,
         {
           items: cosponsors.map((c: any) => ({
             firstName: c.firstName ?? null,
@@ -771,7 +804,8 @@ export const tools: Tool<any, any>[] = [
             isOriginalCosponsor: c.isOriginalCosponsor ?? null,
             sponsorshipDate: c.sponsorshipDate ?? null,
           })),
-          meta: { totalCosponsors: cosponsors.length, partyBreakdown },
+          total: data.total,
+          meta,
         },
       );
     },
@@ -1194,7 +1228,7 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "Congress: Search Summaries", readOnlyHint: true },
     parameters: z.object({
       congress: z.number().int().optional().describe("Congress number to filter by (omit for all congresses)"),
-      bill_type: z.enum(keysEnum(BILL_TYPES)).optional().describe("Bill type to filter by"),
+      bill_type: z.enum(keysEnum(BILL_TYPES)).optional().describe("Bill type to filter by (requires congress)"),
       limit: z.number().int().positive().max(250).default(20).describe("Max results (default: 20)"),
       fromDateTime: z.string().optional().describe("Filter by update date from. Format: YYYY-MM-DDT00:00:00Z"),
       toDateTime: z.string().optional().describe("Filter by update date to. Format: YYYY-MM-DDT00:00:00Z"),
@@ -1202,12 +1236,16 @@ export const tools: Tool<any, any>[] = [
     }),
     execute: async ({ congress, bill_type, limit, fromDateTime, toDateTime, sort }) => {
       const data = await searchSummaries({ congress, billType: bill_type, limit, fromDateTime, toDateTime, sort });
-      if (!data.summaries.length) {
-        return emptyResponse("No summaries found.");
-      }
+      const scope = congress ? `the ${congress}th Congress` : "all Congresses";
+      const meta = {
+        congress, billType: bill_type, fromDateTime, toDateTime, limit,
+        returnedCount: data.summaries.length, total: data.total,
+      };
       return listResponse(
-        `${data.summaries.length} bill summaries${congress ? ` (${congress}th Congress)` : ""}`,
+        `${data.summaries.length} bill summaries returned for ${scope}`,
         {
+          total: data.total,
+          meta,
           items: data.summaries.map(s => ({
             actionDate: s.actionDate ?? null,
             actionDesc: s.actionDesc ?? null,
@@ -2421,8 +2459,8 @@ export const tools: Tool<any, any>[] = [
   {
     name: "congress_bill_full_profile",
     description:
-      "Get a COMPLETE bill profile in ONE call — combines bill details, all cosponsors (with party breakdown), " +
-      "full action timeline, CRS summaries, committees, legislative subjects, text versions, related bills, and all titles. " +
+      "Get a bill profile in one call with bill details, cosponsor counts and a list of up to 50, " +
+      "and bounded lists of actions, summaries, committees, subjects, text versions, related bills, and titles. " +
       "Fetches 8 endpoints in parallel. Use this instead of calling congress_bill_details + congress_bill_actions + " +
       "congress_bill_summaries + congress_bill_committees + congress_bill_subjects + congress_bill_text + " +
       "congress_bill_related + congress_bill_titles individually.\n\n" +
@@ -2441,8 +2479,9 @@ export const tools: Tool<any, any>[] = [
       const sponsor = bill.sponsors?.[0];
 
       return recordResponse(
-        `${bill.type ?? ""}${bill.number ?? ""}: ${bill.title ?? "No title"} (${congress}th Congress) — FULL PROFILE`,
+        `${bill.type ?? ""}${bill.number ?? ""}: ${bill.title ?? "No title"} (${congress}th Congress), bill profile`,
         {
+          failedSections: data.failedSections,
           bill: {
             congress,
             type: bill.type ?? null,
@@ -2460,8 +2499,11 @@ export const tools: Tool<any, any>[] = [
             congressGovUrl: `https://www.congress.gov/bill/${congress}th-congress/${billTypeToUrlSegment(bill_type)}/${bill_number}`,
           },
           cosponsors: {
-            total: data.cosponsors.length,
-            partyBreakdown: data.cosponsorPartyBreakdown,
+            total: data.cosponsorTotal,
+            status: data.cosponsorStatus,
+            counted: data.cosponsors.length,
+            listTruncated: data.cosponsors.length > 50,
+            partyBreakdown: data.cosponsorStatus === "unavailable" ? undefined : data.cosponsorPartyBreakdown,
             list: data.cosponsors.slice(0, 50).map(c => ({
               name: `${c.firstName ?? ""} ${c.lastName ?? ""}`.trim(),
               party: c.party ?? null,
@@ -2754,24 +2796,36 @@ export const tools: Tool<any, any>[] = [
       const data = await getBillVotes(congress, bill_type, bill_number);
 
       const totalVotes = data.houseVotes.length + data.senateVotes.length;
-      if (totalVotes === 0) {
-        return emptyResponse(`No recorded roll-call votes found for ${bill_type.toUpperCase()} ${bill_number} (${congress}th Congress). The bill may not have reached a roll-call vote, or votes may be in a different format.`);
+      const meta = {
+        congress,
+        actionsChecked: data.actionsChecked,
+        actionHistoryStatus: data.actionHistoryStatus,
+        failedVoteLookups: [...data.houseVotes, ...data.senateVotes].filter(v => v.lookupFailed).length,
+      };
+      if (totalVotes === 0 && data.actionHistoryStatus === "complete") {
+        return emptyResponse(`No recorded roll-call votes found for ${bill_type.toUpperCase()} ${bill_number} (${congress}th Congress). The bill may not have reached a roll-call vote, or votes may be in a different format.`, meta);
       }
 
       return recordResponse(
-        `${bill_type.toUpperCase()} ${bill_number} (${congress}th Congress): ${totalVotes} roll-call votes found (${data.houseVotes.length} House, ${data.senateVotes.length} Senate)`,
+        `${bill_type.toUpperCase()} ${bill_number} (${congress}th Congress): ${totalVotes} roll-call votes found (${data.houseVotes.length} House, ${data.senateVotes.length} Senate)` +
+          (data.actionHistoryStatus === "partial" ? ". Action history is partial. A page failed or Congress.gov did not confirm the end of the history." : "") +
+          (meta.failedVoteLookups ? ` ${meta.failedVoteLookups} vote detail lookup(s) failed.` : ""),
         {
           houseVotes: data.houseVotes.map(v => ({
             rollNumber: v.rollNumber,
+            lookupFailed: v.lookupFailed,
             date: v.date ?? null,
             question: v.vote?.voteQuestion ?? v.vote?.question ?? null,
             result: v.vote?.result ?? null,
             partyBreakdown: v.partyTally ?? null,
             totalMembers: v.members?.length ?? null,
             source: v.source ?? null,
+            congressApiFailed: v.congressApiFailed,
+            memberLookupFailed: v.memberLookupFailed,
           })),
           senateVotes: data.senateVotes.map(v => ({
             rollNumber: v.rollNumber,
+            lookupFailed: v.lookupFailed,
             date: v.date ?? null,
             question: v.vote?.question ?? null,
             result: v.vote?.result ?? null,
@@ -2780,6 +2834,7 @@ export const tools: Tool<any, any>[] = [
             totalMembers: v.members?.length ?? null,
           })),
         },
+        meta,
       );
     },
   },

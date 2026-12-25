@@ -78,16 +78,18 @@ function normSearch(search?: string): string | undefined {
 /** Generic search for any OpenFDA endpoint. */
 async function fdaSearch<T>(path: string, opts: SearchOpts = {}): Promise<FdaResult<T>> {
   try {
-    return await api.get<FdaResult<T>>(`/${path}.json`, {
+    const data = await api.get<FdaResult<T>>(`/${path}.json`, {
       search: normSearch(opts.search),
       limit: opts.limit ?? 10,
       skip: opts.skip,
     });
+    if (!Array.isArray(data.results)) throw new Error("openFDA response is missing its results array");
+    return data;
   } catch (e) {
     // openFDA reports zero matches as HTTP 404 NOT_FOUND — that's an empty
     // result, not an error.
     if (/HTTP 404/.test(String(e)) && /NOT_FOUND|No matches found/i.test(String(e))) {
-      return { meta: { results: { skip: 0, limit: opts.limit ?? 10, total: 0 } }, results: [] } as unknown as FdaResult<T>;
+      return { meta: { results: { skip: opts.skip ?? 0, limit: opts.limit ?? 10, total: 0 } }, results: [] } as unknown as FdaResult<T>;
     }
     throw e;
   }
@@ -417,11 +419,13 @@ export async function countEndpoint(endpoint: string, field: string, opts: {
   limit?: number;
 } = {}): Promise<CountResult> {
   try {
-    return await api.get<CountResult>(`/${endpoint}.json`, {
+    const data = await api.get<CountResult>(`/${endpoint}.json`, {
       search: normSearch(opts.search),
       count: field,
       limit: opts.limit,
     });
+    if (!Array.isArray(data.results)) throw new Error("openFDA count response is missing its category array");
+    return data;
   } catch (e) {
     if (/HTTP 404/.test(String(e)) && /NOT_FOUND|No matches found/i.test(String(e))) {
       return { results: [] } as unknown as CountResult;

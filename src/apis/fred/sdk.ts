@@ -100,6 +100,8 @@ export interface FredSearchResult {
 
 /** A single data point in a FRED time series. */
 export interface FredObservation {
+  realtime_start?: string;
+  realtime_end?: string;
   /** Observation date (YYYY-MM-DD). */
   date: string;
   /** Observation value as a string (use `parseFloat()` to convert). A value of "." indicates missing data. */
@@ -108,6 +110,11 @@ export interface FredObservation {
 
 /** Response from a FRED observations query. */
 export interface FredObservations {
+  offset?: number;
+  limit?: number;
+  units?: string;
+  realtime_start?: string;
+  realtime_end?: string;
   /** Total number of observations in the date range. */
   count: number;
   /** Start of the observation range (YYYY-MM-DD). */
@@ -207,9 +214,10 @@ export async function getSeriesInfo(seriesId: string): Promise<FredSeries | null
  *
  * @param seriesId - FRED series ID (e.g. "GDP", "UNRATE", "CPIAUCSL")
  * @param opts - Query options
- * @param opts.start - Start date (YYYY-MM-DD). Defaults to 10 years ago.
+ * @param opts.start - Start date (YYYY-MM-DD). Defaults to 10 years ago for open-ended queries. FRED supplies the earliest bound for end-only queries.
  * @param opts.end - End date (YYYY-MM-DD). Defaults to latest available.
  * @param opts.limit - Maximum observations to return (default: 1000)
+ * @param opts.offset - Zero-based observation offset for pagination
  * @param opts.sort - Sort order: "asc" (oldest first) or "desc" (newest first, default)
  * @param opts.frequency - Aggregate to frequency: "d", "w", "bw", "m", "q", "sa", "a" (plus week-ending variants "wef", "wem", ...)
  * @param opts.units - Transformation: "lin" (levels, default), "chg", "ch1", "pch" (% change), "pc1" (% change from year ago), "pca", "cch", "cca", "log"
@@ -232,6 +240,7 @@ export async function getObservations(seriesId: string, opts: {
   start?: string;
   end?: string;
   limit?: number;
+  offset?: number;
   sort?: "asc" | "desc";
   frequency?: string;
   units?: FredUnits;
@@ -241,6 +250,9 @@ export async function getObservations(seriesId: string, opts: {
   realtimeStart?: string;
   realtimeEnd?: string;
 } = {}): Promise<FredObservations> {
+  if (opts.start && opts.end && opts.start > opts.end) {
+    throw new Error("Invalid observation date range: start must be on or before end.");
+  }
   const tenYearsAgo = new Date();
   tenYearsAgo.setFullYear(tenYearsAgo.getFullYear() - 10);
 
@@ -250,11 +262,12 @@ export async function getObservations(seriesId: string, opts: {
   const realtimeStart = opts.realtimeStart ?? (wantsVintages && !opts.vintageDates ? "1776-07-04" : undefined);
   const realtimeEnd = opts.realtimeEnd ?? (wantsVintages && !opts.vintageDates ? "9999-12-31" : undefined);
 
-  return api.get<FredObservations>("/fred/series/observations", {
+  const data = await api.get<FredObservations>("/fred/series/observations", {
     series_id: seriesId.toUpperCase(),
-    observation_start: opts.start ?? tenYearsAgo.toISOString().split("T")[0],
+    observation_start: opts.start ?? (opts.end ? undefined : tenYearsAgo.toISOString().slice(0, 10)),
     observation_end: opts.end,
     limit: opts.limit ?? 1000,
+    offset: opts.offset,
     sort_order: opts.sort ?? "desc",
     frequency: opts.frequency,
     units: opts.units,
@@ -264,6 +277,8 @@ export async function getObservations(seriesId: string, opts: {
     realtime_start: realtimeStart,
     realtime_end: realtimeEnd,
   });
+  if (!Array.isArray(data.observations)) throw new Error("FRED response is missing its observations array");
+  return data;
 }
 
 // ─── Catalog browsing ────────────────────────────────────────────────

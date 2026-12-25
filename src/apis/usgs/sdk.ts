@@ -178,6 +178,7 @@ export async function searchEarthquakes(opts: {
   minlongitude?: number;
   maxlongitude?: number;
   limit?: number;
+  offset?: number;
   orderby?: "time" | "time-asc" | "magnitude" | "magnitude-asc";
   alertlevel?: "green" | "yellow" | "orange" | "red";
 }): Promise<EarthquakeResponse> {
@@ -197,6 +198,7 @@ export async function searchEarthquakes(opts: {
     minlongitude: opts.minlongitude,
     maxlongitude: opts.maxlongitude,
     limit: opts.limit ?? 20,
+    offset: opts.offset,
     orderby: opts.orderby ?? "time",
     alertlevel: opts.alertlevel,
   };
