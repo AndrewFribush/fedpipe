@@ -10,7 +10,7 @@ import {
   searchEdgar,
   extractConceptData,
   summarizeFinancials,
-  lookupTicker,
+  queryTicker,
   getRecentFilings,
   getInsiderTransactions,
   summarizeInsiderTransactions,
@@ -22,16 +22,16 @@ import {
   EIGHT_K_ITEMS,
   xbrlConcepts,
   type SecFiling,
-  searchConcepts,
+  queryConcepts,
 } from "./sdk.js";
 
 /** Accept a ticker ("AAPL") or CIK; resolve tickers to CIKs. */
 async function toCik(idOrTicker: string): Promise<string> {
   const s = idOrTicker.trim();
   if (/^\d+$/.test(s)) return s;
-  const hits = await lookupTicker(s, 1);
-  if (!hits.length) throw new Error(`sec: no company found for "${s}" — use sec_ticker_lookup to search by name`);
-  return hits[0].cik;
+  const { rows, total } = await queryTicker(s, 1);
+  if (total !== 1 || rows[0]?.match !== "ticker") throw new Error(`Provide a CIK or an exact ticker. Use sec_ticker_lookup to find the CIK for "${s}".`);
+  return rows[0].cik;
 }
 
 /** Year-over-year changes for a sequence of annual observations. */
@@ -48,11 +48,14 @@ function cagr(obs: { period: string | undefined; value: number }[]): { years: nu
 function withYoY(obs: { period: string | undefined; value: number; filed: string }[]) {
   return obs.map((o, i) => {
     const prev = obs[i - 1];
-    const change = prev && prev.value ? (o.value - prev.value) / Math.abs(prev.value) : null;
+    const days = o.period && prev?.period ? (Date.parse(o.period) - Date.parse(prev.period)) / 86_400_000 : 0;
+    const change = prev?.value && days >= 330 && days <= 400 ? (o.value - prev.value) / Math.abs(prev.value) : null;
     return { ...o, yoyChange: change == null ? null : Math.round(change * 10000) / 100 };
   });
 }
 import { tableResponse, listResponse, recordResponse, emptyResponse } from "../../shared/response.js";
+
+const insiderForms = new Set(["3", "4", "5", "144", "3/A", "4/A", "5/A", "144/A"]);
 
 export const tools: Tool<any, any>[] = [
   {
@@ -65,13 +68,13 @@ export const tools: Tool<any, any>[] = [
     parameters: z.object({
       cik: z.string().describe("CIK or ticker"),
       keyword: z.string().describe("Keyword(s) to match against concept names and labels: 'revenue', 'segment', 'lease liability'"),
-      limit: z.number().int().max(100).default(25).describe("Max concepts (default 25)"),
+      limit: z.number().int().min(1).max(100).default(25).describe("Max concepts (default 25)"),
     }),
     execute: async ({ cik: idOrTicker, keyword, limit }) => {
       const cik = await toCik(idOrTicker);
-      const rows = await searchConcepts(cik, keyword, limit);
+      const { rows, total } = await queryConcepts(cik, keyword, limit);
       if (!rows.length) return emptyResponse(`No XBRL concepts matching "${keyword}" for that company.`);
-      return tableResponse(`XBRL concepts matching "${keyword}": ${rows.length}`, { rows: rows as unknown as Record<string, unknown>[] });
+      return tableResponse(`XBRL concepts matching "${keyword}": showing ${rows.length} of ${total}`, { rows, total });
     },
   },
 
@@ -105,8 +108,11 @@ export const tools: Tool<any, any>[] = [
 
       // Last 15 non-insider filings (skip Form 3, 4, 5, 144)
       const majorFilings: SecFiling[] = [];
-      for (let i = 0; i < forms.length && majorFilings.length < 15; i++) {
-        if (["3", "4", "5", "144"].includes(forms[i])) continue;
+      let filingCount = 0;
+      for (let i = 0; i < forms.length; i++) {
+        if (insiderForms.has(forms[i])) continue;
+        filingCount++;
+        if (majorFilings.length >= 15) continue;
         majorFilings.push({
           form: forms[i],
           date: dates[i],
@@ -116,7 +122,7 @@ export const tools: Tool<any, any>[] = [
       }
 
       return recordResponse(
-        `SEC EDGAR: ${res.name || "Unknown"} (CIK ${res.cik}) — ${res.tickers?.join(", ") || "no tickers"}`,
+        `SEC EDGAR: ${res.name || "Unknown"} (CIK ${res.cik}), ${res.tickers?.join(", ") || "no tickers"}. Showing ${majorFilings.length} of ${filingCount} non-insider filings in the recent submissions index.`,
         {
           company: {
             cik: res.cik,
@@ -132,6 +138,7 @@ export const tools: Tool<any, any>[] = [
             formerNames: res.formerNames || [],
           },
           recentFilings: majorFilings,
+          recentFilingsTotal: filingCount,
         },
       );
     },
@@ -173,7 +180,7 @@ export const tools: Tool<any, any>[] = [
           );
         }
         return recordResponse(
-          `${facts.entityName} — ${data.concept} (${data.label}): ${data.annual.length} annual + ${data.quarterly.length} quarterly observations`,
+          `${facts.entityName}: ${data.concept} (${data.label}): ${data.annualTotal} annual + ${data.quarterlyTotal} quarterly periods, showing ${data.annual.length} annual and ${data.quarterly.length} quarterly`,
           {
             entityName: facts.entityName,
             concept: data.concept,
@@ -218,7 +225,7 @@ export const tools: Tool<any, any>[] = [
       });
 
       if (result.hits.length === 0) {
-        return emptyResponse(`No filings found for "${query}".`);
+        return emptyResponse(`No filings found for "${query}" (${result.startDate && result.endDate ? `${result.startDate} to ${result.endDate}` : "all indexed dates"}).`);
       }
 
       const filings = result.hits.map(hit => ({
@@ -228,8 +235,9 @@ export const tools: Tool<any, any>[] = [
         description: hit.description,
       }));
 
+      const period = result.startDate && result.endDate ? `${result.startDate} to ${result.endDate}` : "all indexed dates";
       return listResponse(
-        `SEC filing search "${query}": ${result.total} results, showing ${filings.length}`,
+        `SEC filing search "${query}" (${period}): ${result.totalIsLowerBound ? "at least " : ""}${result.total} document hits, showing ${filings.length}`,
         { items: filings, total: result.total },
       );
     },
@@ -243,12 +251,12 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "SEC: Ticker → CIK", readOnlyHint: true },
     parameters: z.object({
       query: z.string().describe("Ticker ('AAPL', 'MSFT') or company name fragment ('lockheed', 'pfizer')"),
-      limit: z.number().int().max(50).optional().describe("Max matches for name searches (default 10)"),
+      limit: z.number().int().min(1).max(50).optional().describe("Max matches for name searches (default 10)"),
     }),
     execute: async ({ query, limit }) => {
-      const hits = await lookupTicker(query, limit ?? 10);
+      const { rows: hits, total } = await queryTicker(query, limit ?? 10);
       if (!hits.length) return emptyResponse(`No SEC registrant matches "${query}". Only exchange-listed companies appear in the ticker table — try sec_filing_search for others.`);
-      return listResponse(`${hits.length} match(es) for "${query}"`, { items: hits, total: hits.length });
+      return listResponse(`Showing ${hits.length} of ${total} match(es) for "${query}"`, { items: hits, total });
     },
   },
 
@@ -263,21 +271,22 @@ export const tools: Tool<any, any>[] = [
       cik: z.string().describe("CIK or ticker"),
       forms: z.string().optional().describe("Comma-separated form types: '8-K', '10-K,10-Q'. Default: all except insider forms 3/4/5/144"),
       since: z.string().optional().describe("Only filings on/after this date (YYYY-MM-DD)"),
-      limit: z.number().int().max(200).optional().describe("Max filings (default 25)"),
+      limit: z.number().int().min(1).max(200).optional().describe("Max filings (default 25)"),
     }),
     execute: async ({ cik: idOrTicker, forms, since, limit }) => {
       const cik = await toCik(idOrTicker);
       const wanted = forms ? forms.split(",").map((s: string) => s.trim()).filter(Boolean) : undefined;
-      const { company, filings } = await getRecentFilings(cik, { forms: wanted, since, limit: wanted ? limit : Math.max((limit ?? 25) * 3, 100) });
-      const shown = (wanted ? filings : filings.filter(f => !["3", "4", "5", "144", "3/A", "4/A", "5/A"].includes(f.form))).slice(0, limit ?? 25);
-      if (!shown.length) return emptyResponse(`No ${forms ?? ""} filings found for ${company}${since ? ` since ${since}` : ""}.`);
-      return listResponse(`${company}: ${shown.length} filing(s)${forms ? ` (${forms})` : ""}`, {
+      const excludeForms = wanted ? undefined : [...insiderForms];
+      const { company, filings: shown, total } = await getRecentFilings(cik, { forms: wanted, excludeForms, since, limit });
+      const scope = `recent submissions index${since ? `, since ${since}` : ""}${forms ? `, forms ${forms}` : ", excluding insider forms"}`;
+      if (!shown.length) return emptyResponse(`No filings found for ${company} in the ${scope}.`);
+      return listResponse(`${company}: showing ${shown.length} of ${total} filings in the ${scope}`, {
         items: shown.map(f => ({
           form: f.form, filed: f.filingDate, reportDate: f.reportDate, description: f.description,
           ...(f.items.length ? { items: f.items, events: f.events } : {}),
           accessionNumber: f.accessionNumber, url: f.url,
         })),
-        total: shown.length,
+        total,
         meta: { cik, eightKItemCodes: forms?.includes("8-K") ? EIGHT_K_ITEMS : undefined },
       });
     },
@@ -292,7 +301,7 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "SEC: Insider Transactions", readOnlyHint: true },
     parameters: z.object({
       cik: z.string().describe("CIK or ticker"),
-      filings: z.number().int().max(50).optional().describe("How many recent Form 4 filings to parse (default 10; each is one request)"),
+      filings: z.number().int().min(1).max(50).optional().describe("How many recent Form 4 filings to parse (default 10; each is one request)"),
       since: z.string().optional().describe("Only filings on/after this date (YYYY-MM-DD)"),
       include_derivatives: z.boolean().optional().describe("Also include derivative (option/RSU) transactions (default false)"),
       transaction_codes: z.string().optional().describe("Only these codes, comma-separated: 'P,S' for open-market trades"),
@@ -304,17 +313,21 @@ export const tools: Tool<any, any>[] = [
       const res = await getInsiderTransactions(cik, { filings, since, includeDerivatives: include_derivatives, forms: formList });
       const codes = transaction_codes ? new Set(transaction_codes.split(",").map((s: string) => s.trim().toUpperCase())) : null;
       const txs = codes ? res.transactions.filter(t => codes.has(t.code)) : res.transactions;
-      if (!txs.length) return emptyResponse(`No insider transactions parsed for ${res.company} (${res.filingsParsed} Form ${forms ?? "4"} filings checked${codes ? `, codes ${transaction_codes}` : ""}).`);
+      const coverage = `${res.filingsParsed} of ${res.filingsSelected} Form ${forms ?? "4"} filings parsed, ${res.unavailableFilings.length} unavailable. ` +
+        `Selected from ${res.filingsAvailable} matching recent filings${since ? ` filed since ${since}` : ""}. ` +
+        `${res.amendmentsFolded} amendment(s) folded, ${res.amendmentsUnresolved} with no unique original or transaction match.`;
+      if (!txs.length) return emptyResponse(`No insider transactions parsed for ${res.company}${codes ? ` for codes ${transaction_codes}` : ""}. ${coverage}`);
       const summary = summarizeInsiderTransactions(txs, res.filingsParsed);
       return tableResponse(
-        `${res.company}: ${txs.length} insider transaction(s) across ${res.filingsParsed} Form 4 filing(s) — ` +
+        `${res.company}: ${txs.length} insider transaction(s). ${coverage} ` +
         `${summary.openMarketBuys.count} open-market buy(s) ($${summary.openMarketBuys.value.toLocaleString()}), ` +
-        `${summary.openMarketSells.count} open-market sell(s) ($${summary.openMarketSells.value.toLocaleString()})`,
+        `${summary.openMarketSells.count} open-market sell(s) ($${summary.openMarketSells.value.toLocaleString()}).` +
+        (summary.unpricedOpenMarketTransactions ? ` ${summary.unpricedOpenMarketTransactions} open-market transaction(s) without a reported value.` : ""),
         {
           rows: txs.map(t => ({ ...t })),
           columns: ["transactionDate", "owner", "relationship", "code", "acquiredOrDisposed", "shares", "pricePerShare", "value", "sharesOwnedAfter", "security", "ownership", "filingDate", "url"],
           total: txs.length,
-          meta: { summary, cik },
+          meta: { summary, cik, unavailableFilings: res.unavailableFilings, amendmentsFolded: res.amendmentsFolded, amendmentsUnresolved: res.amendmentsUnresolved },
         },
       );
     },
@@ -389,7 +402,7 @@ export const tools: Tool<any, any>[] = [
       }
       if (!data) return emptyResponse(`No data for concept "${concept}" (CIK ${cik}).`);
       return recordResponse(
-        `${data.entityName} — ${data.tag} (${data.label}): ${data.annual.length} annual + ${data.quarterly.length} quarterly observations [${data.unit}]`,
+        `${data.entityName}: ${data.tag} (${data.label}): ${data.annualTotal} annual + ${data.quarterlyTotal} quarterly periods, showing ${data.annual.length} annual and ${data.quarterly.length} quarterly [${data.unit}]`,
         {
           entityName: data.entityName,
           concept: data.tag,
@@ -456,7 +469,7 @@ export const tools: Tool<any, any>[] = [
       const sorted = [...pool].sort((a, b) => order === "asc" ? a.val - b.val : b.val - a.val);
       const top = sorted.slice(0, limit);
       return tableResponse(
-        `${frame.label} (${frame.tag}) ${frame.period} [${frame.unit}]: ${peerCiks ? `${pool.length} of the requested companies reported${missingNote}` : `${frame.count} companies reported`}, showing ${order === "asc" ? "lowest" : "highest"} ${top.length}`,
+        `${frame.label} (${frame.tag}) ${frame.period} [${frame.unit}]: ${peerCiks ? `${pool.length} of ${peerCiks.size} requested companies reported${missingNote}` : `${frame.count} companies reported`}, showing ${order === "asc" ? "lowest" : "highest"} ${top.length}`,
         {
           rows: top.map(d => ({
             company: d.entityName,
@@ -465,7 +478,7 @@ export const tools: Tool<any, any>[] = [
             location: d.loc,
             periodEnd: d.end,
           })),
-          total: frame.count,
+          total: peerCiks ? pool.length : frame.count,
           meta: { concept: frame.tag, period: frame.period, unit: frame.unit },
         },
       );

@@ -7,19 +7,21 @@ export const tools: Tool<any, any>[] = [
   {
     name: "ofac_search",
     description:
-      "Screen a person or company name against the U.S. Treasury OFAC Specially Designated Nationals (SDN) sanctions list. Returns matching sanctioned entities with the program(s) that designated them. First call fetches the ~6MB list (cached); queries are instant. Keyless.",
+      "Screen a person or company name against primary names and aliases on the U.S. Treasury OFAC Specially Designated Nationals (SDN) list. Returns matching designations, programs and aliases. Keyless.",
     annotations: { title: "OFAC: SDN Sanctions Search", readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     parameters: z.object({
-      name: z.string().describe("Person or company name (substring, case-insensitive) — e.g. 'Rosneft', 'Maduro', 'Wagner'"),
-      limit: z.number().int().max(100).default(25).describe("Max matches (default 25)"),
+      name: z.string().describe("Person or company name. All complete words must occur in a single name or alias, in any order."),
+      limit: z.number().int().min(1).max(100).default(25).describe("Max matches (default 25)"),
     }),
     execute: async (args) => {
-      const { matches, total, listSize } = await searchSdn(args.name, args.limit);
+      const { matches, total, listSize, aliasCount, unlinkedAliases } = await searchSdn(args.name, args.limit);
+      const scope = `Searched ${listSize.toLocaleString()} primary names and ${aliasCount.toLocaleString()} aliases from OFAC SDN.CSV and ALT.CSV using whole words in any order.` +
+        (unlinkedAliases ? ` Screening incomplete: ${unlinkedAliases} alias row(s) could not be linked to an SDN designation.` : "");
       if (!matches.length) {
-        return emptyResponse(`No SDN match for "${args.name}" (screened against ${listSize.toLocaleString()} designations). No match is not a clearance — verify names, aliases, and the Consolidated list at ofac.treasury.gov.`);
+        return emptyResponse(`No match among searchable SDN records for "${args.name}". ${scope} Verify identities and check the separate Consolidated list at ofac.treasury.gov before relying on this result.`);
       }
       return listResponse(
-        `${total} OFAC SDN designation(s) match "${args.name}", showing ${matches.length}`,
+        `${total} OFAC SDN designation(s) match "${args.name}", showing ${matches.length}. ${scope}`,
         {
           items: matches.map(m => ({
             name: m.name,
@@ -28,6 +30,7 @@ export const tools: Tool<any, any>[] = [
             title: m.title ?? undefined,
             remarks: m.remarks ?? undefined,
             sdnId: m.id,
+            matchedAliases: m.matchedAliases.length ? m.matchedAliases : undefined,
           })),
           total,
         },
