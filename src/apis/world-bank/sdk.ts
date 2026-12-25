@@ -54,8 +54,40 @@ export interface WBCountry {
   latitude: string;
 }
 
-// World Bank wraps responses in [metadata, data] tuple
-type WBResponse<T> = [{ page: number; pages: number; per_page: string; total: number }, T[]];
+export interface WBPage<T> {
+  page: number;
+  pages: number;
+  total: number;
+  data: T[];
+}
+
+async function wbPage<T>(path: string, params: Record<string, string | number | undefined>, page = 1): Promise<WBPage<T>> {
+  const res = await api.get<unknown>(path, { ...params, format: "json", page });
+  const [meta, rows] = Array.isArray(res) ? res : [];
+  const total = meta?.total;
+  const pages = meta?.pages;
+  const empty = total === 0 && (rows === null || (Array.isArray(rows) && rows.length === 0));
+  if (Number(meta?.page) !== page || !Number.isSafeInteger(total) || total < 0 ||
+      !Number.isSafeInteger(pages) || pages < 0 ||
+      (!empty && (!Array.isArray(rows) || !rows.length || total < rows.length || page > pages))) {
+    throw new Error(`World Bank ${path} returned an invalid or unavailable response for page ${page}.`);
+  }
+  return { page, pages, total, data: empty ? [] : rows };
+}
+
+async function wbAll<T>(path: string, params: Record<string, string | number | undefined>): Promise<{ total: number; data: T[] }> {
+  const first = await wbPage<T>(path, params);
+  const data = first.data;
+  for (let page = 2; page <= first.pages; page++) {
+    const next = await wbPage<T>(path, params, page);
+    if (next.total !== first.total || next.pages !== first.pages) {
+      throw new Error(`World Bank ${path} pagination changed at page ${page}.`);
+    }
+    data.push(...next.data);
+  }
+  if (data.length !== first.total) throw new Error(`World Bank ${path} returned an incomplete result.`);
+  return { total: first.total, data };
+}
 
 /** World Bank topic (thematic grouping of indicators). */
 export interface WBTopic {
@@ -95,17 +127,17 @@ export async function getIndicator(indicatorId: string, opts: {
   country?: string;  // ISO2 code, "US", "GB", "all", or semicolon-separated "US;GB;DE"
   dateRange?: string; // "2020:2024" or single year "2024"
   perPage?: number;
+  page?: number;
+  allPages?: boolean;
 } = {}): Promise<{ total: number; data: WBIndicatorValue[] }> {
-  const country = opts.country ?? "US";
-  const data = await api.get<WBResponse<WBIndicatorValue>>(
-    `/country/${country}/indicator/${indicatorId}`,
-    { format: "json", date: opts.dateRange, per_page: opts.perPage ?? 100 }
-  );
-  if (!Array.isArray(data) || data.length < 2) return { total: 0, data: [] };
-  return { total: data[0].total, data: data[1] ?? [] };
+  const path = `/country/${opts.country ?? "US"}/indicator/${indicatorId}`;
+  const params = { date: opts.dateRange, per_page: opts.perPage ?? 100 };
+  if (opts.allPages) return wbAll<WBIndicatorValue>(path, params);
+  const { total, data } = await wbPage<WBIndicatorValue>(path, params, opts.page);
+  return { total, data };
 }
 
-/** Compare an indicator across multiple countries. */
+/** Compare an indicator across multiple countries, retrieving all pages. */
 export async function compareCountries(indicatorId: string, countries: string[], opts?: {
   dateRange?: string; perPage?: number;
 }): Promise<{ total: number; data: WBIndicatorValue[] }> {
@@ -113,6 +145,7 @@ export async function compareCountries(indicatorId: string, countries: string[],
     country: countries.join(";"),
     dateRange: opts?.dateRange,
     perPage: opts?.perPage ?? 500,
+    allPages: true,
   });
 }
 
@@ -128,38 +161,34 @@ export async function searchIndicators(query: string, opts: {
   limit?: number;
   source?: string | number; // restrict to a single source database (e.g. 2 = WDI)
 } = {}): Promise<WBIndicatorInfo[]> {
-  const limit = opts.limit ?? 30;
-  const catalog: WBIndicatorInfo[] = [];
-  let page = 1, pages = 1;
-  do {
-    const data = await api.get<WBResponse<WBIndicatorInfo>>("/indicator", { format: "json", per_page: 20000, source: opts.source, page });
-    if (!Array.isArray(data) || data.length < 2 || !data[1]) break;
-    pages = data[0].pages;
-    catalog.push(...data[1]);
-    page++;
-  } while (page <= pages);
+  return (await searchIndicatorMatches(query, opts)).data;
+}
 
-  const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const phrase = terms.join(" ");
+/** Search the catalog and report how many indicators matched before applying the limit. */
+export async function searchIndicatorMatches(query: string, opts: {
+  limit?: number; source?: string | number;
+} = {}): Promise<{ total: number; data: WBIndicatorInfo[] }> {
+  const { data: catalog } = await wbAll<WBIndicatorInfo>("/indicator", { per_page: 20000, source: opts.source });
+  const phrase = query.trim().toLowerCase().split(/\s+/).join(" ");
+  const terms = [...new Set(phrase.split(" ").filter(Boolean))];
   const scored = catalog
     .map(i => {
       const name = (i.name ?? "").toLowerCase(), id = (i.id ?? "").toLowerCase();
       if (id === query.toLowerCase()) return { i, score: 100 };
       const inName = terms.filter(t => name.includes(t)).length;
-      const inNote = inName < terms.length ? terms.filter(t => (i.sourceNote ?? "").toLowerCase().includes(t)).length : 0;
-      if (inName < terms.length && inName + inNote < terms.length) return null;
+      const note = (i.sourceNote ?? "").toLowerCase();
+      if (!terms.every(t => name.includes(t) || note.includes(t))) return null;
       return { i, score: (inName === terms.length ? 10 : 0) + (name.includes(phrase) ? 5 : 0) + (name.startsWith(phrase) ? 3 : 0) - name.length / 200 };
     })
     .filter((x): x is { i: WBIndicatorInfo; score: number } => !!x)
     .sort((a, b) => b.score - a.score);
-  return scored.slice(0, limit).map(x => x.i);
+  return { total: scored.length, data: scored.slice(0, opts.limit ?? 30).map(x => x.i) };
 }
 
 /** Metadata for one indicator (definition, source, unit). */
 export async function getIndicatorInfo(indicatorId: string): Promise<WBIndicatorInfo | null> {
-  const data = await api.get<WBResponse<WBIndicatorInfo>>(`/indicator/${indicatorId}`, { format: "json" });
-  if (!Array.isArray(data) || data.length < 2) return null;
-  return data[1]?.[0] ?? null;
+  const { data } = await wbPage<WBIndicatorInfo>(`/indicator/${indicatorId}`, {});
+  return data[0] ?? null;
 }
 
 /** Common aggregate/region codes the API accepts alongside country codes. */
@@ -209,16 +238,13 @@ export async function resolveCountries(list: string[]): Promise<{ codes: string[
 
 /** List countries with metadata. */
 export async function listCountries(perPage = 300): Promise<WBCountry[]> {
-  const data = await api.get<WBResponse<WBCountry>>("/country", { format: "json", per_page: perPage });
-  if (!Array.isArray(data) || data.length < 2) return [];
-  return (data[1] ?? []).filter(c => c.region?.id !== "NA"); // filter out aggregates
+  const { data } = await wbPage<WBCountry>("/country", { per_page: perPage });
+  return data.filter(c => c.region?.id !== "NA"); // filter out aggregates
 }
 
 /** Helper to fetch a simple WB list endpoint. */
 async function wbList<T>(path: string): Promise<T[]> {
-  const data = await api.get<WBResponse<T>>(path, { format: "json", per_page: 2000 });
-  if (!Array.isArray(data) || data.length < 2) return [];
-  return data[1] ?? [];
+  return (await wbAll<T>(path, { per_page: 2000 })).data;
 }
 
 /** List the 21 thematic topics indicators are grouped under. */
@@ -239,6 +265,16 @@ export async function listSources(): Promise<WBSource[]> {
 /** List all indicators provided by a specific source database. */
 export async function getSourceIndicators(sourceId: string | number): Promise<WBIndicatorInfo[]> {
   return wbList<WBIndicatorInfo>(`/source/${sourceId}/indicator`);
+}
+
+/** Browse one topic's indicators, with 1,000 indicators per page. */
+export function getTopicIndicatorPage(topicId: string | number, page = 1): Promise<WBPage<WBIndicatorInfo>> {
+  return wbPage(`/topic/${topicId}/indicator`, { per_page: 1000 }, page);
+}
+
+/** Browse one source's indicators, with 1,000 indicators per page. */
+export function getSourceIndicatorPage(sourceId: string | number, page = 1): Promise<WBPage<WBIndicatorInfo>> {
+  return wbPage(`/source/${sourceId}/indicator`, { per_page: 1000 }, page);
 }
 
 /** List geographic regions and regional aggregates. */

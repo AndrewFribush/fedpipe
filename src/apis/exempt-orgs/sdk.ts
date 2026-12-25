@@ -59,10 +59,15 @@ const subsectionLabel = (code: string) => SUBSECTION[code?.padStart(2, "0")] ?? 
 
 const cacheDir = () => bulkCacheDir("exempt-orgs");
 const dbFile = () => join(cacheDir(), "eo_bmf.db");
+const failedSources = new Map<string, string>();
+
+export interface ExemptOrgDatasetStatus extends BulkStatus {
+  failedSource?: string;
+}
 
 // ─── Ingest ──────────────────────────────────────────────────────────
 
-async function buildDb(db: SqliteDb) {
+async function buildDb(db: SqliteDb, path: string) {
   const cols = Object.keys(COLUMNS);
   db.exec(`CREATE TABLE orgs(${cols.map(c => `${c} TEXT`).join(", ")});`);
   const insert = db.prepare(`INSERT INTO orgs(${cols.join(",")}) VALUES(${cols.map(() => "?").join(",")})`);
@@ -70,21 +75,28 @@ async function buildDb(db: SqliteDb) {
   let count = 0;
   let lastModified = "";
   db.exec("BEGIN");
-  for (const f of FILES) {
-    const download = await bulkDownload(fileUrl(f));
-    if (f === FILES[0]) lastModified = download.lastModified;
-    const gen = csvRecords(download.buffer.toString("utf8"));
-    const header = gen.next().value as string[] | undefined;
-    requireColumns(header?.map(name => name.trim()), ["EIN", "NAME", "STATE"]);
-    const idx: Record<string, number> = {};
-    header!.forEach((name, i) => { idx[name.trim()] = i; });
-    const picks = Object.values(COLUMNS).map(src => idx[src] ?? -1);
-    for (const rec of gen) {
-      if (rec.length !== header!.length || !/^\d{9}$/.test(rec[idx.EIN].trim())) {
-        throw new Error("exempt-orgs: unexpected CSV row");
+  for (const file of FILES) {
+    try {
+      const download = await bulkDownload(fileUrl(file));
+      if (file === FILES[0]) lastModified = download.lastModified;
+      const records = csvRecords(download.buffer.toString("utf8"));
+      const header = records.next().value as string[] | undefined;
+      requireColumns(header?.map(name => name.trim()), ["EIN", "NAME", "STATE"]);
+      const indices = Object.fromEntries(header!.map((name, i) => [name.trim(), i]));
+      const picks = Object.values(COLUMNS).map(column => indices[column] ?? -1);
+      const before = count;
+      for (const row of records) {
+        if (row.length !== header!.length || !/^\d{9}$/.test(row[indices.EIN].trim())) {
+          throw new Error("Unexpected IRS CSV row");
+        }
+        insert.run(...picks.map(i => i < 0 ? "" : row[i].trim()));
+        count++;
       }
-      insert.run(...picks.map(i => (i >= 0 ? (rec[i] ?? "").trim() : "")));
-      count++;
+      if (count === before) throw new Error("IRS CSV contains no organization records");
+    } catch (cause) {
+      const source = `${file}.csv`;
+      failedSources.set(path, source);
+      throw new Error(`IRS EO BMF failed to load ${source}.`, { cause });
     }
   }
   db.exec("COMMIT");
@@ -94,7 +106,22 @@ async function buildDb(db: SqliteDb) {
 }
 
 async function ensureDb() {
-  return ensureBulkDb({ path: dbFile(), check: () => bulkSourceDate(fileUrl("eo1")), build: buildDb });
+  const path = dbFile();
+  const { db, status } = await ensureBulkDb({
+    path,
+    check: async () => {
+      try {
+        return await bulkSourceDate(fileUrl(FILES[0]));
+      } catch (cause) {
+        failedSources.set(path, `${FILES[0]}.csv`);
+        throw new Error(`IRS EO BMF failed to check ${FILES[0]}.csv.`, { cause });
+      }
+    },
+    build: db => buildDb(db, path),
+  });
+  if (!status.stale) failedSources.delete(path);
+  const failedSource = status.stale ? failedSources.get(path) : undefined;
+  return { db, status: { ...status, ...(failedSource ? { failedSource } : {}) } };
 }
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -110,10 +137,15 @@ export interface ExemptOrg {
   assets: number | null;
   income: number | null;
   revenue: number | null;
+  taxPeriod: string | null;
 }
 
 function toOrg(r: any): ExemptOrg {
-  const num = (v: unknown) => { const n = Number(v); return Number.isFinite(n) && String(v).trim() !== "" ? n : null; };
+  const num = (v: unknown) => {
+    const n = Number(v);
+    return v != null && Number.isFinite(n) && String(v).trim() !== "" ? n : null;
+  };
+  const taxPeriod = /^(\d{4})(0[1-9]|1[0-2])$/.exec(r.tax_period ?? "");
   return {
     ein: r.ein,
     name: r.name,
@@ -125,6 +157,7 @@ function toOrg(r: any): ExemptOrg {
     assets: num(r.asset_amt),
     income: num(r.income_amt),
     revenue: num(r.revenue_amt),
+    taxPeriod: taxPeriod ? `${taxPeriod[1]}-${taxPeriod[2]}` : null,
   };
 }
 
@@ -138,7 +171,7 @@ export async function searchOrgs(params: {
   nteePrefix?: string;
   ein?: string;
   limit?: number;
-}): Promise<BulkStatus & { rows: ExemptOrg[]; total: number }> {
+}): Promise<ExemptOrgDatasetStatus & { rows: ExemptOrg[]; total: number }> {
   const { db, status } = await ensureDb();
   try {
     const where: string[] = [];
@@ -160,12 +193,12 @@ export async function searchOrgs(params: {
 }
 
 /** Look up one organization by EIN. */
-export async function getOrg(ein: string): Promise<(ExemptOrg & BulkStatus) | null> {
+export async function getOrg(ein: string): Promise<(ExemptOrg & ExemptOrgDatasetStatus) | null> {
   const { data, status } = await findOrg(ein);
   return data ? { ...data, ...status } : null;
 }
 
-export async function findOrg(ein: string): Promise<{ data: ExemptOrg | null; status: BulkStatus }> {
+export async function findOrg(ein: string): Promise<{ data: ExemptOrg | null; status: ExemptOrgDatasetStatus }> {
   const { db, status } = await ensureDb();
   try {
     const row = db.prepare("SELECT * FROM orgs WHERE ein = ?").get(normalizeEin(ein));
@@ -176,7 +209,7 @@ export async function findOrg(ein: string): Promise<{ data: ExemptOrg | null; st
 }
 
 /** Dataset status. */
-export async function datasetInfo(): Promise<BulkStatus> {
+export async function datasetInfo(): Promise<ExemptOrgDatasetStatus> {
   const { db, status } = await ensureDb();
   db.close();
   return status;
@@ -186,6 +219,7 @@ export async function datasetInfo(): Promise<BulkStatus> {
 export function clearCache(): void {
   let dir: string;
   try { dir = cacheDir(); } catch { return; }
+  failedSources.delete(join(dir, "eo_bmf.db"));
   try {
     for (const f of readdirSync(dir)) if (/^eo_bmf\.db(\.tmp-\d+)?$/.test(f)) rmSync(join(dir, f), { force: true });
   } catch { /* nothing to clear */ }

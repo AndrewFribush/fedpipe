@@ -88,44 +88,53 @@ export const tools: Tool<any, any>[] = [
   {
     name: "lobbying_contributions",
     description:
-      "Search campaign contributions made by lobbyists — shows which lobbyists donated to which politicians.\n" +
-      "Required under the LDA to disclose political contributions by registered lobbyists.",
-    annotations: { title: "Lobbying: Campaign Contributions", readOnlyHint: true },
+      "Search LD-203 contribution disclosures, including FECA campaign contributions, presidential libraries, inaugural committees, and other reportable payments. Returns filing items with original or amendment provenance.",
+    annotations: { title: "Lobbying: LD-203 Contribution Disclosures", readOnlyHint: true },
     parameters: z.object({
       filing_year: z.number().int().optional().describe("Year: 2020-2026"),
       registrant_name: z.string().optional().describe("Lobbying firm name"),
       lobbyist_name: z.string().optional().describe("Individual lobbyist name"),
-      page_size: z.number().int().max(25).default(20).describe("Results per page (default 20)"),
+      page_size: z.number().int().positive().max(25).default(20).describe("Filings per page (default 20)"),
+      page: z.number().int().positive().default(1).describe("Filing page (default 1)"),
     }),
-    execute: async ({ filing_year, registrant_name, lobbyist_name, page_size }) => {
-      const data = await searchContributions({ filing_year, registrant_name, lobbyist_name, page_size });
-      if (!data.results?.length) return emptyResponse("No contribution filings found.");
-
-      // Flatten nested contribution_items from each filing
-      const allContributions: any[] = [];
-      for (const filing of data.results) {
-        if (!filing.contribution_items?.length) continue;
-        for (const item of filing.contribution_items) {
-          allContributions.push({
+    execute: async ({ filing_year, registrant_name, lobbyist_name, page_size, page }) => {
+      const data = await searchContributions({ filing_year, registrant_name, lobbyist_name, page_size, page });
+      const filings = data.results.map(filing => ({
+        filingUuid: filing.filing_uuid,
+        filingType: filing.filing_type_display,
+        filingTypeCode: filing.filing_type,
+        filingYear: filing.filing_year,
+        filingPeriod: filing.filing_period_display,
+        noContributions: filing.no_contributions,
+      }));
+      const rows = data.results.flatMap((filing, index) =>
+        (filing.contribution_items ?? []).map(item => {
+          const amount = item.amount?.trim() ? Number(item.amount) : NaN;
+          return {
             lobbyist: filing.lobbyist ? `${filing.lobbyist.first_name} ${filing.lobbyist.last_name}`.trim() : null,
             registrant: filing.registrant?.name,
             filerType: filing.filer_type_display,
             recipient: item.payee_name,
             honoree: item.honoree_name,
-            amount: item.amount ? `$${Number(item.amount).toLocaleString()}` : null,
+            amount: Number.isFinite(amount) ? `$${amount.toLocaleString()}` : null,
             date: item.date,
             type: item.contribution_type_display,
             contributor: item.contributor_name,
-          });
-        }
-      }
-
-      const filingsWithItems = data.results.filter((r: any) => r.contribution_items?.length > 0).length;
-
-      return tableResponse(
-        `Lobbying contributions: ${data.count} filings total, ${filingsWithItems} with contribution items, ${allContributions.length} individual contributions`,
-        { rows: allContributions, total: data.count },
+            contributionTypeCode: item.contribution_type,
+            ...filings[index],
+          };
+        }),
       );
+      const nextPage = data.next ? page + 1 : undefined;
+      const maxRows = 10000;
+      const returnedItems = Math.min(rows.length, maxRows);
+      const meta = { filingYear: filing_year, page, pageSize: page_size, matchedFilings: data.count,
+        returnedFilings: filings.length, omittedFilings: data.count - filings.length, next: data.next, nextPage, filings,
+        unit: "USD", filingItems: rows.length, returnedItems, omittedPageItems: rows.length - returnedItems,
+        note: "Items are reported on the filings shown. Original and amended filings can report the same payment." };
+      const scope = `LD-203${filing_year ? ` ${filing_year}` : ""}, page ${page}: ${filings.length} of ${data.count} filings`;
+      if (!rows.length) return emptyResponse(`${scope}, no filing items on this page.`, meta);
+      return tableResponse(`${scope}, ${rows.length} filing items on this page, showing ${returnedItems}.`, { rows, maxRows, meta });
     },
   },
 

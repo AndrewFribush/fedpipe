@@ -6,6 +6,8 @@ import { z } from "zod";
 import type { Tool } from "fastmcp";
 import {
   queryCensus,
+  getVariableMetadata,
+  type CensusVariable,
   searchVariables,
   resolveGeography,
   resolveState,
@@ -19,16 +21,16 @@ import {
 } from "./sdk.js";
 import { tableResponse, listResponse, recordResponse, emptyResponse } from "../../shared/response.js";
 
-/** Convert a row array + headers into an object, coercing numeric values. */
-function rowToObject(headers: string[], row: string[]): Record<string, unknown> {
-  const geoKeys = new Set(["NAME", "state", "county", "place", "tract", "block group", "zip code tabulation area"]);
-  const obj: Record<string, unknown> = {};
-  headers.forEach((h, i) => {
-    const val = row[i];
-    const num = Number(val);
-    obj[h] = !geoKeys.has(h) && !isNaN(num) && val !== "" ? num : val;
-  });
-  return obj;
+function numericValue(value: string | number | null | undefined): number | null {
+  if (value == null || String(value).trim() === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+function numericField(header: string, metadata: CensusVariable | undefined): boolean {
+  const identifiers = /^(NAME|GEO_?ID.*|UCGID|NAICS\d*|SIC\d*|FIPS.*|.*(?:CODE|FIPS)|YEAR|TIME|EMPSZES|LFO|INDGROUP|STATE|COUNTY|PLACE|TRACT|BLOCK(?: GROUP)?|COUNTY SUBDIVISION|ZIP CODE TABULATION AREA)$/i;
+  if (metadata?.predicateOnly || identifiers.test(header)) return false;
+  return /^(int|integer|long|float|double|number|decimal)$/i.test(metadata?.predicateType ?? "");
 }
 
 export const tools: Tool<any, any>[] = [
@@ -68,7 +70,10 @@ export const tools: Tool<any, any>[] = [
         extra[k] = v.join("=");
       }
       const data = await queryCensus(dataset, variables, for_geo, in_geo, extra, { ucgid, descriptive });
-      const rows = data.rows.map(row => rowToObject(data.headers, row));
+      const metadata = data.rows.length ? await getVariableMetadata(dataset) : {};
+      const numeric = data.headers.map(header => numericField(header, metadata[header]));
+      const rows = data.rows.map(row => Object.fromEntries(data.headers.map((header, i) =>
+        [header, numeric[i] ? numericValue(row[i]) : row[i]])));
       const where = ucgid ? `ucgid=${ucgid}` : `for=${for_geo}${in_geo ? ` in=${in_geo}` : ""}`;
       return tableResponse(
         `Census ${dataset}: ${data.rows.length} records for get=${variables} ${where}`,
@@ -113,9 +118,9 @@ export const tools: Tool<any, any>[] = [
         .sort((a, b) => Number(b[popIdx]) - Number(a[popIdx]))
         .map(row => ({
           name: row[nameIdx],
-          population: Number(row[popIdx]),
-          medianIncome: Number(row[incIdx]),
-          medianAge: parseFloat(row[ageIdx]),
+          population: numericValue(row[popIdx]),
+          medianIncome: numericValue(row[incIdx]),
+          medianAge: numericValue(row[ageIdx]),
         }));
 
       return tableResponse(
@@ -123,7 +128,7 @@ export const tools: Tool<any, any>[] = [
         {
           rows: states,
           columns: ["name", "population", "medianIncome", "medianAge"],
-          meta: { year: y, dataset: "ACS 1-Year" },
+          meta: { year: y, dataset: "ACS 1-Year", units: { population: "people", medianIncome: "USD", medianAge: "years" } },
         },
       );
     },
@@ -148,7 +153,7 @@ export const tools: Tool<any, any>[] = [
         return emptyResponse(`No variables matching "${keyword}" in ${dataset}.`);
       }
       return listResponse(
-        `Census variables matching "${keyword}" in ${dataset}: ${matches.length} found`,
+        `Census variables matching "${keyword}" in ${dataset}: showing ${matches.length} (limit ${max_results ?? 20})`,
         { items: matches, meta: { dataset, keyword } },
       );
     },
@@ -197,7 +202,7 @@ export const tools: Tool<any, any>[] = [
       dataset: z.string().optional().describe("Dataset path (default '2023/acs/acs5')"),
       keyword: z.string().optional().describe("Topic keywords: 'median income', 'poverty', 'housing tenure', 'educational attainment'"),
       table_id: z.string().optional().describe("List variables in this table instead of searching: 'B19013', 'B01001', 'DP05'"),
-      include_all_variables: z.boolean().optional().describe("With table_id: include margins of error and annotations, not just estimates"),
+      include_all_variables: z.boolean().optional().describe("With table_id: include ACS margins of error and annotations"),
       max_results: z.number().int().max(100).optional().describe("Max tables (default 20)"),
     }),
     execute: async ({ dataset, keyword, table_id, include_all_variables, max_results }) => {

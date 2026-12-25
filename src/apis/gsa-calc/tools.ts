@@ -16,7 +16,7 @@ import {
   worksiteTypes,
   orderableFields,
 } from "./sdk.js";
-import type { CeilingRate } from "./sdk.js";
+import type { CeilingRate, CeilingRateSearchResult } from "./sdk.js";
 import { listResponse, recordResponse, emptyResponse } from "../../shared/response.js";
 import { describeEnum, describeKeys } from "../../shared/enum-utils.js";
 
@@ -25,7 +25,7 @@ function rateToRecord(r: CeilingRate): Record<string, unknown> {
     laborCategory: r.laborCategory,
     vendor: r.vendorName,
     contract: r.contractNumber,
-    price: `$${r.currentPrice.toFixed(2)}/hr`,
+    price: r.currentPrice == null ? null : `$${r.currentPrice.toFixed(2)}/hr`,
   };
   if (r.educationLevel) rec.education = r.educationLevel;
   if (r.minYearsExperience != null) rec.minExperience = `${r.minYearsExperience} yrs`;
@@ -36,6 +36,24 @@ function rateToRecord(r: CeilingRate): Record<string, unknown> {
   if (r.sin) rec.sin = r.sin;
   if (r.contractEnd) rec.contractEnd = r.contractEnd;
   return rec;
+}
+
+function ratePage(label: string, result: CeilingRateSearchResult): string {
+  const { total, totalRelation, hits, page, pageSize, nextPage, wageStats } = result;
+  const maxItems = 1000;
+  const returnedCount = Math.min(hits.length, maxItems);
+  const meta = { total, totalRelation, page, pageSize, returnedCount, nextPage, unit: "USD/hour",
+    omittedCount: totalRelation === "eq" ? total - returnedCount : undefined,
+    omittedAtLeast: totalRelation === "gte" ? Math.max(0, total - returnedCount) : undefined };
+  if (!hits.length) return emptyResponse(`${label}: no rates on page ${page}.`, meta);
+
+  const count = `${totalRelation === "gte" ? "at least " : ""}${total.toLocaleString()}`;
+  let summary = `${label}: ${count} rate(s), showing ${returnedCount} on page ${page}`;
+  if (wageStats) {
+    summary += ` | Price range: $${wageStats.min.toFixed(2)}-$${wageStats.max.toFixed(2)}/hr, avg: $${wageStats.avg.toFixed(2)}/hr`;
+    if (wageStats.median != null) summary += `, median: $${wageStats.median.toFixed(2)}/hr`;
+  }
+  return listResponse(summary, { items: hits.map(rateToRecord), total: Math.max(total, hits.length), maxItems, meta });
 }
 
 export const tools: Tool<any, any>[] = [
@@ -59,8 +77,8 @@ export const tools: Tool<any, any>[] = [
       subcategory: z.string().optional().describe("Service subcategory - e.g. 'IT Services', 'Engineering'"),
       ordering: z.string().optional().describe(`Sort field: ${describeKeys(orderableFields)}. Default: current_price`),
       sort: z.enum(["asc", "desc"]).optional().describe("Sort direction (default: asc)"),
-      page: z.number().optional().describe("Page number (default 1)"),
-      page_size: z.number().default(20).describe("Results per page (default 20)"),
+      page: z.number().int().positive().optional().describe("Page number (default 1)"),
+      page_size: z.number().int().positive().max(1000).default(20).describe("Results per page (default 20)"),
     }),
     execute: async (args) => {
       const result = await searchCeilingRates({
@@ -82,21 +100,7 @@ export const tools: Tool<any, any>[] = [
         pageSize: args.page_size,
       });
 
-      if (!result.hits.length) {
-        return emptyResponse("No ceiling rates found matching the criteria.");
-      }
-
-      const items = result.hits.map(rateToRecord);
-
-      // Build summary with wage stats if available
-      let summary = `Found ${result.total.toLocaleString()} rate(s), showing ${result.hits.length}`;
-      if (result.wageStats) {
-        const ws = result.wageStats;
-        summary += ` | Price range: $${ws.min.toFixed(2)}-$${ws.max.toFixed(2)}/hr, avg: $${ws.avg.toFixed(2)}/hr`;
-        if (ws.median != null) summary += `, median: $${ws.median.toFixed(2)}/hr`;
-      }
-
-      return listResponse(summary, { items, total: result.total });
+      return ratePage("GSA CALC+ search", result);
     },
   },
   {
@@ -124,28 +128,16 @@ export const tools: Tool<any, any>[] = [
   {
     name: "calc_contract_rates",
     description:
-      "Get all ceiling rates for a specific GSA MAS contract by its contract number (IDV PIID). Shows all labor categories and rates awarded under that contract.",
+      "Browse ceiling rates for a specific GSA MAS contract by its contract number (IDV PIID). Use page to continue through the contract's awarded rates.",
     annotations: { title: "GSA CALC: Contract Rates", readOnlyHint: true },
     parameters: z.object({
       contract_number: z.string().describe("GSA contract number (IDV PIID) - e.g. 'GS10F0303V', 'GS35F0581X'"),
-      page_size: z.number().default(100).describe("Max results (default 100)"),
+      page_size: z.number().int().positive().max(1000).default(100).describe("Results per page (default 100)"),
+      page: z.number().int().positive().optional().describe("Page number (default 1)"),
     }),
     execute: async (args) => {
-      const result = await getRatesByContract(args.contract_number, args.page_size);
-
-      if (!result.hits.length) {
-        return emptyResponse(`No rates found for contract ${args.contract_number}.`);
-      }
-
-      const items = result.hits.map(rateToRecord);
-
-      let summary = `Contract ${args.contract_number}: ${result.total} rate(s), showing ${result.hits.length}`;
-      if (result.wageStats) {
-        const ws = result.wageStats;
-        summary += ` | $${ws.min.toFixed(2)}-$${ws.max.toFixed(2)}/hr, avg: $${ws.avg.toFixed(2)}/hr`;
-      }
-
-      return listResponse(summary, { items, total: result.total });
+      const result = await getRatesByContract(args.contract_number, args.page_size, args.page);
+      return ratePage(`Contract ${args.contract_number}`, result);
     },
   },
 ];

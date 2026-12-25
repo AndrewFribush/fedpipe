@@ -40,8 +40,14 @@ function mapRow(r: Record<string, any>): FaraRegistrant {
 /** All currently active FARA registrants (the API returns the full list). */
 export async function activeRegistrants(): Promise<FaraRegistrant[]> {
   const res = await api.get<Record<string, any>>("/api/v1/Registrants/json/Active", {});
-  const rows = res.REGISTRANTS_ACTIVE?.ROW;
-  return Array.isArray(rows) ? rows.map(mapRow) : rows ? [mapRow(rows)] : [];
+  const raw = res.REGISTRANTS_ACTIVE?.ROW;
+  const rows = Array.isArray(raw) ? raw : [raw];
+  if (rows.some(row => !row || typeof row !== "object" || Array.isArray(row) ||
+      !["string", "number"].includes(typeof row.Registration_Number) ||
+      String(row.Registration_Number).trim() === "" || typeof row.Name !== "string")) {
+    throw new Error("FARA registry returned an unrecognized registrants response.");
+  }
+  return rows.map(mapRow);
 }
 
 /** Filter active registrants by name / business-name substring. */

@@ -136,6 +136,7 @@ export const STATUS_CODES = {
 
 /**
  * Search alternative fuel stations (EV chargers, CNG, biodiesel, hydrogen, etc.).
+ * Supply a ZIP or both coordinates for proximity search. Radius is in miles.
  *
  * Example:
  *   const result = await searchAltFuelStations({ state: "CA", fuel_type: "ELEC", limit: 20 });
@@ -152,9 +153,13 @@ export async function searchAltFuelStations(opts: {
   latitude?: number;
   longitude?: number;
 } = {}): Promise<AltFuelStationsResult> {
-  return api.get<AltFuelStationsResult>("/alt-fuel-stations/v1.json", {
+  const coordinates = opts.latitude != null && opts.longitude != null;
+  const proximity = opts.zip != null || coordinates;
+  if (opts.radius != null && !proximity) throw new Error("NREL station radius requires a ZIP code or both coordinates.");
+  const path = proximity ? "/alt-fuel-stations/v1/nearest.json" : "/alt-fuel-stations/v1.json";
+  const result = await api.get<AltFuelStationsResult>(path, {
     state: opts.state,
-    zip: opts.zip,
+    location: coordinates ? undefined : opts.zip,
     fuel_type: opts.fuel_type,
     limit: opts.limit,
     radius: opts.radius,
@@ -164,10 +169,15 @@ export async function searchAltFuelStations(opts: {
     latitude: opts.latitude,
     longitude: opts.longitude,
   });
+  if (!Array.isArray(result?.fuel_stations) || !Number.isInteger(result.total_results) ||
+      result.total_results < result.fuel_stations.length || (!result.fuel_stations.length && result.total_results > 0 && opts.limit !== 0)) {
+    throw new Error("NREL station source returned an incomplete station list.");
+  }
+  return result;
 }
 
 /**
- * Get electricity utility rates by latitude/longitude.
+ * Get 2012 annual average utility prices (USD/kWh) by latitude/longitude.
  *
  * Example:
  *   const rates = await getUtilityRates(40.7128, -74.006);
@@ -179,7 +189,7 @@ export async function getUtilityRates(lat: number, lon: number): Promise<Utility
 
 /**
  * Get solar resource data (irradiance) by latitude/longitude.
- * Returns GHI, DNI, and tilt-at-latitude monthly/annual averages.
+ * Returns 1998-2009 modeled GHI, DNI, and tilt-at-latitude monthly/annual averages (kWh/m²/day).
  *
  * Example:
  *   const solar = await getSolarResource(34.0522, -118.2437);

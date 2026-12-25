@@ -9,9 +9,9 @@ export default {
   name: "nrel",
   displayName: "NREL (Clean Energy)",
   category: "Environment",
-  description: "EV charging stations, alt fuel stations, electricity rates, solar resource data from the National Renewable Energy Laboratory",
+  description: "EV charging stations, alt fuel stations, 2012 average electricity rates, and 1998-2009 modeled solar resource data from the National Renewable Energy Laboratory",
   auth: { envVar: "DATA_GOV_API_KEY", signup: "https://api.data.gov/signup/" },
-  workflow: "nrel_fuel_stations to find EV chargers/alt fuel → nrel_utility_rates for electricity costs → nrel_solar for solar potential",
+  workflow: "nrel_fuel_stations to find EV chargers/alt fuel → nrel_utility_rates for historical 2012 electricity rates → nrel_solar for solar potential",
   tips: "Fuel types: ELEC (EV), E85 (ethanol), CNG (natural gas), LPG (propane), BD (biodiesel), HY (hydrogen). Status: E=open, P=planned, T=temporarily unavailable.",
   domains: ["energy", "environment", "transportation"],
   crossRef: [
@@ -19,7 +19,7 @@ export default {
     { question: "vehicle safety", route: "nrel_fuel_stations (ELEC — EV charger locations)" },
     { question: "transportation", route: "nrel_fuel_stations (alt fuel station infrastructure)" },
     { question: "state-level", route: "nrel_fuel_stations, nrel_utility_rates, nrel_solar (energy infrastructure and rates by state)" },
-    { question: "housing", route: "nrel_utility_rates, nrel_solar (electricity costs and solar potential for housing)" },
+    { question: "housing", route: "nrel_utility_rates, nrel_solar (2012 electricity rates and 1998-2009 modeled solar resource)" },
   ],
   reference: {
   fuelTypes: FUEL_TYPES,

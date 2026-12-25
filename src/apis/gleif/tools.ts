@@ -65,7 +65,7 @@ export const tools: Tool<any, any>[] = [
   {
     name: "gleif_ownership",
     description:
-      "Corporate structure for an LEI: direct parent, ultimate parent, and direct children (subsidiaries). A missing parent means the entity reports none to GLEIF (standalone, or using a reporting exemption) — that's an answer, not an error.",
+      "Corporate structure for an LEI: direct parent, ultimate parent, and direct children (subsidiaries). A missing parent means no parent LEI was reported for that relationship. Returns up to 25 direct children.",
     annotations: { title: "GLEIF: Ownership Structure", readOnlyHint: true },
     parameters: z.object({
       lei: z.string().length(20).describe("20-character LEI of the entity"),
@@ -75,12 +75,14 @@ export const tools: Tool<any, any>[] = [
       const bits: string[] = [];
       bits.push(own.ultimateParent ? `ultimate parent: ${own.ultimateParent.legalName}` : "no ultimate parent reported");
       if (own.directParent && own.directParent.lei !== own.ultimateParent?.lei) bits.push(`direct parent: ${own.directParent.legalName}`);
-      bits.push(own.childrenTotal ? `${own.childrenTotal} direct child(ren)` : "no children reported");
+      bits.push(own.childrenTotal ? `${own.childrenTotal} direct child(ren), showing ${own.children.length}` : "no children reported");
       return recordResponse(`LEI ${args.lei}: ${bits.join("; ")}`, {
         directParent: own.directParent ? brief(own.directParent) : null,
         ultimateParent: own.ultimateParent ? brief(own.ultimateParent) : null,
         children: own.children.map(brief),
         childrenTotal: own.childrenTotal,
+        childrenReturned: own.children.length,
+        childrenOmitted: own.childrenTotal - own.children.length,
       });
     },
   },

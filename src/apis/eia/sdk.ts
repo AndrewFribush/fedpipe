@@ -26,6 +26,8 @@ const api = createClient({
 
 // ─── Types ───────────────────────────────────────────────────────────
 
+type EiaQueryParams = Record<string, string | number | string[] | undefined>;
+
 /** Eia Response. */
 export interface EiaResponse {
   response: {
@@ -36,6 +38,7 @@ export interface EiaResponse {
     frequency?: string;
   };
   request?: Record<string, unknown>;
+  coverage?: { start?: string; end?: string; frequency?: string; offset: number };
 }
 
 /** Eia Observation. */
@@ -114,10 +117,47 @@ export const routes: EiaRoute[] = [
  */
 export async function queryEia(
   route: string,
-  params: Record<string, string | number | string[] | undefined> = {},
+  params: EiaQueryParams = {},
 ): Promise<EiaResponse> {
   const normalizedRoute = route.startsWith("/") ? route : `/${route}`;
-  return api.get<EiaResponse>(`${normalizedRoute}`, params);
+  return api.get<EiaResponse>(normalizedRoute, params);
+}
+
+async function queryEnergyPage(route: string, params: EiaQueryParams): Promise<EiaResponse> {
+  const offset = Number(params.offset ?? 0);
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("EIA offset must be a nonnegative integer.");
+  const data = await queryEia(route, params);
+  const rawTotal: number | string | undefined = data?.response?.total;
+  const total = typeof rawTotal === "string" && /^\d+$/.test(rawTotal) ? Number(rawTotal) : rawTotal;
+  const rows = data?.response?.data;
+  if (!Array.isArray(rows) || !Number.isSafeInteger(total) || total < 0 ||
+      rows.length > Math.max(0, total - offset) || (rows.length === 0 && offset < total) ||
+      rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) {
+    throw new Error("EIA returned an incomplete or invalid observations response.");
+  }
+  return { ...data, response: { ...data.response, total }, coverage: {
+    start: typeof params.start === "string" ? params.start : undefined,
+    end: typeof params.end === "string" ? params.end : undefined,
+    frequency: data.response.frequency ?? (typeof params.frequency === "string" ? params.frequency : undefined),
+    offset,
+  } };
+}
+
+function dateBounds(opts: { start?: string; end?: string }, frequency: string, yearsBack: number) {
+  const year = new Date().getFullYear() - yearsBack;
+  const defaultStart = frequency === "annual" ? String(year)
+    : frequency === "daily" || frequency === "weekly" ? `${year}-01-01` : `${year}-01`;
+  const start = opts.start ?? (opts.end === undefined ? defaultStart : undefined);
+  const end = opts.end;
+  const datePattern = /^\d{4}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?)?$/;
+  if ([start, end].some(value => value !== undefined && (!datePattern.test(value) ||
+      (value.length === 10 && new Date(value).toISOString().slice(0, 10) !== value)))) {
+    throw new Error("EIA dates must use YYYY, YYYY-MM, or YYYY-MM-DD.");
+  }
+  if (start && end && start > end && !start.startsWith(`${end}-`)) {
+    throw new Error("EIA start must be on or before end.");
+  }
+  return { start, end };
 }
 
 /** Get petroleum data (spot prices, gasoline, diesel). */
@@ -143,29 +183,29 @@ export async function getPetroleum(opts: {
     all: { route: "/petroleum/pri/spt/data" },
   };
 
-  const prod = (opts.product || "crude").toLowerCase().replace(/[\s-]+/g, "_");
-  // An unknown product that looks like an EIA series id passes through as a
-  // series facet on the spot route (e.g. "RWTC", "EER_EPJK_PF4_RGC_DPG").
-  const entry = productMap[prod]
-    ?? (opts.product && /^[A-Za-z0-9_]{3,}$/.test(opts.product)
-      ? { route: "/petroleum/pri/spt/data", facet: ["series", opts.product.toUpperCase()] as [string, string] }
-      : productMap.crude);
+  const product = opts.product ?? "crude";
+  const prod = product.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  const series = product.trim().toUpperCase();
+  const entry = (Object.hasOwn(productMap, prod) ? productMap[prod] : undefined)
+    ?? Object.values(productMap).find(item => item.facet?.[1] === series)
+    ?? (/^EER_[A-Z0-9]+(?:_[A-Z0-9]+){2,}$/.test(series)
+      ? { route: "/petroleum/pri/spt/data", facet: ["series", series] } : undefined);
+  if (!entry) throw new Error(`Unknown petroleum product "${product}". Use a listed product or a petroleum series ID.`);
   const route = entry.route;
 
   const params = qp({
     frequency: opts.frequency || "monthly",
     "data[0]": "value",
-    start: opts.start || `${new Date().getFullYear() - 2}-01`,
+    ...dateBounds(opts, opts.frequency || "monthly", 2),
     "sort[0][column]": "period",
     "sort[0][direction]": "desc",
-    end: opts.end,
     length: opts.length,
     offset: opts.offset,
   });
 
   if (entry.facet) params[`facets[${entry.facet[0]}][]`] = entry.facet[1];
 
-  return queryEia(route, params);
+  return queryEnergyPage(route, params);
 }
 
 /** Get electricity data (retail sales, prices, etc.). */
@@ -186,10 +226,9 @@ export async function getElectricity(opts: {
   const params = qp({
     frequency: opts.frequency || "monthly",
     "data[0]": generation ? "generation" : (opts.dataType || "price"),
-    start: opts.start || `${new Date().getFullYear() - 2}-01`,
+    ...dateBounds(opts, opts.frequency || "monthly", 2),
     "sort[0][column]": "period",
     "sort[0][direction]": "desc",
-    end: opts.end,
     length: opts.length,
     offset: opts.offset,
     [generation ? "facets[location][]" : "facets[stateid][]"]: opts.state?.toUpperCase(),
@@ -197,14 +236,14 @@ export async function getElectricity(opts: {
     "facets[fueltypeid][]": generation ? opts.fuelType?.toUpperCase() : undefined,
   });
 
-  return queryEia(generation ? "/electricity/electric-power-operational-data/data" : "/electricity/retail-sales/data", params);
+  return queryEnergyPage(generation ? "/electricity/electric-power-operational-data/data" : "/electricity/retail-sales/data", params);
 }
 
 /** Get natural gas prices. */
 
 // Friendly name → natural-gas price process code (facet values are codes
 // like PRS, not words — "RESIDENTIAL" matches nothing).
-const GAS_PROCESS: Record<string, string> = {
+export const GAS_PROCESS: Readonly<Record<string, string>> = {
   residential: "PRS", commercial: "PCS", industrial: "PIN",
   citygate: "PG1", city_gate: "PG1", electric: "PEU", electric_power: "PEU",
   wellhead: "FWA", imports: "PM0", exports: "PEX", lng_imports: "PML", lng_exports: "PNG",
@@ -218,19 +257,19 @@ export async function getNaturalGas(opts: {
   length?: number;
   offset?: number;
 } = {}): Promise<EiaResponse> {
+  const process = opts.process?.trim().toLowerCase();
   const params = qp({
     frequency: opts.frequency || "monthly",
     "data[0]": "value",
-    start: opts.start || `${new Date().getFullYear() - 2}-01`,
+    ...dateBounds(opts, opts.frequency || "monthly", 2),
     "sort[0][column]": "period",
     "sort[0][direction]": "desc",
-    end: opts.end,
     length: opts.length,
     offset: opts.offset,
-    "facets[process][]": opts.process ? (GAS_PROCESS[opts.process.toLowerCase()] ?? opts.process.toUpperCase()) : undefined,
+    "facets[process][]": process ? (Object.hasOwn(GAS_PROCESS, process) ? GAS_PROCESS[process] : process.toUpperCase()) : undefined,
   });
 
-  return queryEia("/natural-gas/pri/sum/data", params);
+  return queryEnergyPage("/natural-gas/pri/sum/data", params);
 }
 
 /** Get state energy profile data (SEDS). */
@@ -245,17 +284,16 @@ export async function getStateEnergy(opts: {
   const params = qp({
     frequency: "annual",
     "data[0]": "value",
-    start: opts.start || String(new Date().getFullYear() - 5),
+    ...dateBounds(opts, "annual", 5),
     "sort[0][column]": "period",
     "sort[0][direction]": "desc",
-    end: opts.end,
     length: opts.length,
     offset: opts.offset,
     "facets[stateId][]": opts.state?.toUpperCase(),
     "facets[seriesId][]": (opts.msn || "TETCB").toUpperCase(),
   });
 
-  return queryEia("/seds/data", params);
+  return queryEnergyPage("/seds/data", params);
 }
 
 /** Get total energy overview. */
@@ -270,16 +308,15 @@ export async function getTotalEnergy(opts: {
   const params = qp({
     frequency: opts.frequency || "monthly",
     "data[0]": "value",
-    start: opts.start || `${new Date().getFullYear() - 2}-01`,
+    ...dateBounds(opts, opts.frequency || "monthly", 2),
     "sort[0][column]": "period",
     "sort[0][direction]": "desc",
-    end: opts.end,
     length: opts.length,
     offset: opts.offset,
     "facets[msn][]": opts.msn?.toUpperCase(),
   });
 
-  return queryEia("/total-energy/data", params);
+  return queryEnergyPage("/total-energy/data", params);
 }
 
 /** Clear cached responses. */
