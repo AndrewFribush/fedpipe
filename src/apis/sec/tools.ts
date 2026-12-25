@@ -45,7 +45,7 @@ function cagr(obs: { period: string | undefined; value: number }[]): { years: nu
   return { years: Math.round(years * 10) / 10, percent: Math.round(((last.value / first.value) ** (1 / years) - 1) * 10000) / 100 };
 }
 
-function withYoY(obs: { period: string | undefined; value: number; filed: string }[]) {
+function withYoY(obs: { start?: string; period: string | undefined; value: number; filed: string }[]) {
   return obs.map((o, i) => {
     const prev = obs[i - 1];
     const days = o.period && prev?.period ? (Date.parse(o.period) - Date.parse(prev.period)) / 86_400_000 : 0;
@@ -187,10 +187,13 @@ export const tools: Tool<any, any>[] = [
             label: data.label,
             description: data.description,
             unit: data.unit,
-            annual: withYoY(data.annual.map(d => ({ period: d.end, value: d.val, filed: d.filed }))),
+            annual: withYoY(data.annual.map(d => ({ start: d.start, period: d.end, value: d.val, filed: d.filed }))),
             cagr: cagr(data.annual.map(d => ({ period: d.end, value: d.val }))),
-            quarterly: data.quarterly.map(d => ({ period: d.end, value: d.val, filed: d.filed })),
+            quarterly: data.quarterly.map(d => ({ start: d.start, period: d.end, value: d.val, filed: d.filed })),
+            yearToDate: data.yearToDate.map(d => ({ start: d.start, period: d.end, value: d.val, filed: d.filed })),
           },
+          { annualTotal: data.annualTotal, quarterlyTotal: data.quarterlyTotal, yearToDateTotal: data.yearToDateTotal,
+            annualShown: data.annual.length, quarterlyShown: data.quarterly.length, yearToDateShown: data.yearToDate.length },
         );
       }
 
@@ -378,9 +381,8 @@ export const tools: Tool<any, any>[] = [
   {
     name: "sec_company_concept",
     description:
-      "Get the full reported history of a single XBRL financial concept for one company.\n" +
-      "Faster and smaller than sec_company_financials when you only need one metric's time series " +
-      "(e.g. quarterly revenue for 10 years).\n\n" +
+      "Get the latest filing version per fiscal period for one XBRL concept, in one reported unit. " +
+      "Returns up to 20 annual, 12 quarterly and 12 year-to-date observations. Use start_date and end_date to retrieve earlier periods.\n\n" +
       "Common concepts: Revenues, NetIncomeLoss, Assets, Liabilities, StockholdersEquity, " +
       "EarningsPerShareBasic, CashAndCashEquivalentsAtCarryingValue.",
     annotations: { title: "SEC: Company Concept Time Series", readOnlyHint: true },
@@ -388,12 +390,14 @@ export const tools: Tool<any, any>[] = [
       cik: z.string().describe("CIK number (e.g. '0000320193' for Apple; leading zeros optional) or ticker ('AAPL')"),
       concept: z.string().describe("XBRL concept tag, e.g. 'Revenues', 'NetIncomeLoss', 'Assets'"),
       taxonomy: z.enum(["us-gaap", "ifrs-full", "dei", "srt"]).default("us-gaap").describe("XBRL taxonomy (default us-gaap)"),
+      start_date: z.iso.date().optional().describe("Earliest observation end date (inclusive)."),
+      end_date: z.iso.date().optional().describe("Latest observation end date (inclusive)."),
     }),
-    execute: async ({ cik: idOrTicker, concept, taxonomy }) => {
+    execute: async ({ cik: idOrTicker, concept, taxonomy, start_date, end_date }) => {
       const cik = await toCik(idOrTicker);
       let data;
       try {
-        data = await getCompanyConcept(cik, concept, taxonomy);
+        data = await getCompanyConcept(cik, concept, taxonomy, { startDate: start_date, endDate: end_date });
       } catch (e) {
         if (e instanceof Error && /HTTP 404/.test(e.message)) {
           return emptyResponse(`Concept "${concept}" not reported by CIK ${cik} in taxonomy ${taxonomy}.`);
@@ -401,16 +405,28 @@ export const tools: Tool<any, any>[] = [
         throw e;
       }
       if (!data) return emptyResponse(`No data for concept "${concept}" (CIK ${cik}).`);
+      const meta = {
+        startDate: start_date, endDate: end_date,
+        annualTotal: data.annualTotal, annualShown: data.annual.length,
+        quarterlyTotal: data.quarterlyTotal, quarterlyShown: data.quarterly.length,
+        yearToDateTotal: data.yearToDateTotal, yearToDateShown: data.yearToDate.length,
+        truncated: data.annualTotal > data.annual.length || data.quarterlyTotal > data.quarterly.length || data.yearToDateTotal > data.yearToDate.length,
+      };
+      const window = start_date || end_date ? `, observation end dates ${start_date ?? "unbounded"} to ${end_date ?? "unbounded"}` : "";
       return recordResponse(
-        `${data.entityName}: ${data.tag} (${data.label}): ${data.annualTotal} annual + ${data.quarterlyTotal} quarterly periods, showing ${data.annual.length} annual and ${data.quarterly.length} quarterly [${data.unit}]`,
+        `${data.entityName}: ${data.tag} (${data.label}): ${data.annualTotal} annual + ${data.quarterlyTotal} quarterly + ${data.yearToDateTotal} year-to-date periods, ` +
+        `showing ${data.annual.length} annual and ${data.quarterly.length} quarterly and ${data.yearToDate.length} year-to-date [${data.unit}]${window}.` +
+        (meta.truncated ? " Earlier observations were omitted within one or more period categories." : ""),
         {
           entityName: data.entityName,
           concept: data.tag,
           label: data.label,
           unit: data.unit,
-          annual: data.annual.map(d => ({ period: d.end, value: d.val, fy: d.fy, filed: d.filed })),
-          quarterly: data.quarterly.map(d => ({ period: d.end, value: d.val, fy: d.fy, fp: d.fp, filed: d.filed })),
+          annual: data.annual.map(d => ({ start: d.start, period: d.end, value: d.val, fy: d.fy, filed: d.filed })),
+          quarterly: data.quarterly.map(d => ({ start: d.start, period: d.end, value: d.val, fy: d.fy, fp: d.fp, filed: d.filed })),
+          yearToDate: data.yearToDate.map(d => ({ start: d.start, period: d.end, value: d.val, fy: d.fy, fp: d.fp, filed: d.filed })),
         },
+        meta,
       );
     },
   },

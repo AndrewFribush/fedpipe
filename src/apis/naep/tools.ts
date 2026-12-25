@@ -23,12 +23,19 @@ import {
 import { tableResponse, listResponse, emptyResponse } from "../../shared/response.js";
 import { keysEnum, describeEnum } from "../../shared/enum-utils.js";
 
+function statisticFields(statType: string) {
+  const statistic = STAT_TYPES[statType as keyof typeof STAT_TYPES];
+  const unit = statType === "MN:MN" || statType === "SD:SD" || statType?.startsWith("PC:") ? "scale score points"
+    : statType === "RP:RP" || /^(?:ALC|ALD):/.test(statType) ? "percent" : undefined;
+  return { statType, statistic, unit };
+}
+
 export const tools: Tool<any, any>[] = [
   {
     name: "naep_scores",
     description:
       "Get NAEP test scores (Nation's Report Card) — the gold standard for measuring U.S. student achievement.\n" +
-      "Returns average scale scores by subject, grade, state, and demographic group.\n\n" +
+      "Returns average scale scores or the selected statistic by subject, grade, state, and demographic group.\n\n" +
       "Subjects: 'reading', 'math', 'science', 'writing', 'civics', 'history', 'geography', 'economics', 'tel', 'music'\n" +
       "Grades: 4, 8, 12 (math: 4,8 only; economics/tel/music: 8 or 12 only)\n" +
       "Variables: 'TOTAL' (all students), 'SDRACE' (race), 'GENDER', 'SLUNCH3' (school lunch/poverty), 'PARED' (parent education)\n" +
@@ -54,14 +61,16 @@ export const tools: Tool<any, any>[] = [
         subscale,
         categoryindex,
       });
-      if (!data.result?.length) return emptyResponse(`No NAEP data found for ${subject} grade ${grade}.`);
+      const window = year || "Current";
+      if (!data.result.length) return emptyResponse(`No NAEP data found for ${subject} grade ${grade}, assessment selection ${window}, statistic ${stat_type || "MN:MN"}.`);
       return tableResponse(
-        `NAEP ${subject} grade ${grade}: ${data.result.length} data points`,
+        `NAEP ${subject} grade ${grade}, assessment selection ${window}: ${data.result.length} data points`,
         {
           rows: data.result.map(r => ({
             year: r.year, jurisdiction: r.jurisdiction,
             variable: r.variable, category: r.varValueLabel || r.varValue,
             value: r.value, standardError: r.se, errorFlag: r.errorFlag,
+            ...statisticFields(r.stattype),
           })),
         },
       );
@@ -71,8 +80,7 @@ export const tools: Tool<any, any>[] = [
   {
     name: "naep_achievement_levels",
     description:
-      "Get the percentage of students at each NAEP achievement level: Below Basic, Basic, Proficient, Advanced.\n" +
-      "THIS IS THE KEY LITERACY/NUMERACY METRIC — shows what % of students can read/do math at grade level.\n" +
+      "Get the percentages of students in mutually exclusive NAEP achievement levels: Below Basic, Basic, Proficient, Advanced.\n" +
       "Example: '37% of 4th graders scored Below Basic in reading' comes from this data.",
     annotations: { title: "NAEP: Achievement Levels", readOnlyHint: true },
     parameters: z.object({
@@ -89,14 +97,15 @@ export const tools: Tool<any, any>[] = [
         jurisdiction: jurisdiction || "NP",
         year: year || "Current",
       });
-      if (!data.result?.length) return emptyResponse(`No achievement level data found for ${subject} grade ${grade}.`);
+      const window = year || "Current";
+      if (!data.result.length) return emptyResponse(`No achievement level data found for ${subject} grade ${grade}, assessment selection ${window}.`);
       return tableResponse(
-        `NAEP achievement levels: ${subject} grade ${grade}, ${data.result.length} data points`,
+        `NAEP achievement levels: ${subject} grade ${grade}, assessment selection ${window}, ${data.result.length} percentages`,
         {
           rows: data.result.map(r => ({
             year: r.year, jurisdiction: r.jurisdiction,
             variable: r.variable, category: r.varValueLabel || r.varValue,
-            statType: r.stattype, value: r.value, standardError: r.se,
+            ...statisticFields(r.stattype), value: r.value, standardError: r.se,
           })),
         },
       );

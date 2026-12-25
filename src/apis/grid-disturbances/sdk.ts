@@ -58,8 +58,11 @@ interface RawRecord {
   number_of_customers_affected?: number | string | null;
 }
 
-const num = (v: unknown): number | null =>
-  v == null || v === "" || Number.isNaN(Number(v)) ? null : Number(v);
+function num(value: unknown): number | null {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
 
 function mapRecord(r: RawRecord): GridEvent {
   return {
@@ -107,28 +110,48 @@ export async function searchEvents(opts: {
   limit?: number;
   offset?: number;
 } = {}): Promise<{ total: number; events: GridEvent[] }> {
-  const res = await api.get<{ total_count?: number; results?: RawRecord[] }>("/records", {
+  const res = await fetchPage({
     select: SELECT,
     where: buildWhere(opts),
     order_by: "date_event_began desc",
     limit: Math.min(opts.limit ?? 50, 100),
     offset: opts.offset ?? 0,
   });
-  return { total: res.total_count ?? 0, events: (res.results ?? []).map(mapRecord) };
+  return { total: res.total_count, events: res.results.map(mapRecord) };
+}
+
+async function fetchPage(params: { select: string; where?: string; order_by: string; limit: number; offset: number }) {
+  const page = await api.get<{ total_count: number; results: RawRecord[] }>("/records", params);
+  if (!Number.isSafeInteger(page?.total_count) || page.total_count < 0 || !Array.isArray(page.results) ||
+      page.results.some(row => !row || typeof row !== "object" || Array.isArray(row)) ||
+      (page.results.length && params.offset + page.results.length > page.total_count)) {
+    throw new Error(`ORNL returned an invalid OE-417 page at offset ${params.offset}.`);
+  }
+  return page;
 }
 
 /** Fetch every event matching a filter (paginated), for aggregation. */
 async function fetchAll(where?: string): Promise<GridEvent[]> {
   const all: GridEvent[] = [];
-  for (let offset = 0; offset < 5000; offset += 100) {
-    const res = await api.get<{ total_count?: number; results?: RawRecord[] }>("/records", {
-      select: SELECT, where, limit: 100, offset,
+  let expected: number | undefined;
+  while (all.length < 5000) {
+    const offset = all.length;
+    const page = await fetchPage({
+      select: SELECT, where, order_by: "date_event_began desc,area_affected,event_type,nerc_region",
+      limit: 100, offset,
+    }).catch(error => {
+      if (expected === undefined) throw error;
+      throw new Error(`ORNL OE-417 aggregation failed after ${all.length} of ${expected} events at offset ${offset}: ${error.message}`, { cause: error });
     });
-    const batch = res.results ?? [];
-    all.push(...batch.map(mapRecord));
-    if (batch.length < 100 || all.length >= (res.total_count ?? 0)) break;
+    expected ??= page.total_count;
+    if (page.total_count !== expected) {
+      throw new Error(`ORNL OE-417 event count changed from ${expected} to ${page.total_count} at offset ${offset}. Retry the query.`);
+    }
+    all.push(...page.results.map(mapRecord));
+    if (all.length === expected) return all;
+    if (!page.results.length) break;
   }
-  return all;
+  throw new Error(`ORNL OE-417 aggregation stopped after ${all.length} of ${expected} events. Try a narrower query.`);
 }
 
 /** Aggregate disturbance events into breakdowns by cause, region, and month. */
@@ -136,8 +159,10 @@ export async function getSummary(opts: {
   state?: string; eventType?: string; nercRegion?: string; startDate?: string; endDate?: string;
 } = {}): Promise<{
   total: number;
-  totalDemandLossMw: number;
-  totalCustomersAffected: number;
+  totalDemandLossMw: number | null;
+  totalCustomersAffected: number | null;
+  demandLossReportedEvents: number;
+  customersAffectedReportedEvents: number;
   byCause: Array<{ key: string; count: number }>;
   byNercRegion: Array<{ key: string; count: number }>;
   byMonth: Array<{ key: string; count: number }>;
@@ -155,10 +180,26 @@ export async function getSummary(opts: {
   const byMonth = tally(e => e.month).sort(
     (a, b) => MONTHS.indexOf(a.key) - MONTHS.indexOf(b.key),
   );
+  let demandLossReportedEvents = 0;
+  let customersAffectedReportedEvents = 0;
+  let demandLoss = 0;
+  let customersAffected = 0;
+  for (const event of events) {
+    if (event.demand_loss_mw !== null) {
+      demandLoss += event.demand_loss_mw;
+      demandLossReportedEvents++;
+    }
+    if (event.customers_affected !== null) {
+      customersAffected += event.customers_affected;
+      customersAffectedReportedEvents++;
+    }
+  }
   return {
     total: events.length,
-    totalDemandLossMw: events.reduce((s, e) => s + (e.demand_loss_mw ?? 0), 0),
-    totalCustomersAffected: events.reduce((s, e) => s + (e.customers_affected ?? 0), 0),
+    totalDemandLossMw: demandLossReportedEvents ? demandLoss : null,
+    totalCustomersAffected: customersAffectedReportedEvents ? customersAffected : null,
+    demandLossReportedEvents,
+    customersAffectedReportedEvents,
     byCause: tally(e => e.event_type),
     byNercRegion: tally(e => e.nerc_region),
     byMonth,

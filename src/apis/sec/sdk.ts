@@ -119,7 +119,7 @@ export interface SecSearchResult {
   }[];
 }
 
-/** A single XBRL concept's full time series for one company (companyconcept API). */
+/** A single XBRL concept's latest observations per period in the requested window. */
 export interface SecCompanyConcept {
   cik: number;
   entityName: string;
@@ -130,8 +130,10 @@ export interface SecCompanyConcept {
   unit: string;
   annual: SecXbrlObservation[];
   quarterly: SecXbrlObservation[];
+  yearToDate: SecXbrlObservation[];
   annualTotal: number;
   quarterlyTotal: number;
+  yearToDateTotal: number;
 }
 
 /** One company's value for a concept in a reporting frame (frames API). */
@@ -402,16 +404,17 @@ function latestObservation(obs: SecXbrlObservation[]): SecXbrlObservation | unde
   undefined);
 }
 
-function comparablePeriods(obs: SecXbrlObservation[], annual: boolean): SecXbrlObservation[] {
+function comparablePeriods(obs: SecXbrlObservation[], kind: "annual" | "quarterly" | "yearToDate"): SecXbrlObservation[] {
   const periods = new Map<string, SecXbrlObservation>();
-  const form = annual ? /^(?:10-K|20-F|40-F)(?:\/A)?$/ : /^10-Q(?:\/A)?$/;
+  const form = kind === "annual" ? /^(?:10-K|20-F|40-F)(?:\/A)?$/ : /^10-Q(?:\/A)?$/;
+  const [minDays, maxDays] = kind === "annual" ? [330, 400] : kind === "quarterly" ? [70, 110] : [150, 310];
   for (const row of obs) {
     if (!row.end || !form.test(row.form)) continue;
     if (row.start) {
       const days = (Date.parse(row.end) - Date.parse(row.start)) / 86_400_000;
       // Allow 52/53-week years and fiscal quarters with unequal month lengths.
-      if (!(days >= (annual ? 330 : 70) && days <= (annual ? 400 : 110))) continue;
-    }
+      if (!(days >= minDays && days <= maxDays)) continue;
+    } else if (kind === "yearToDate") continue;
     const key = `${row.start ?? ""}/${row.end}`;
     const prior = periods.get(key);
     if (!prior || filingOrder(row, prior) > 0) periods.set(key, row);
@@ -420,9 +423,13 @@ function comparablePeriods(obs: SecXbrlObservation[], annual: boolean): SecXbrlO
 }
 
 function conceptPeriods(obs: SecXbrlObservation[], quarterlyLimit: number) {
-  const annual = comparablePeriods(obs, true);
-  const quarterly = comparablePeriods(obs, false);
-  return { annual: annual.slice(-20), quarterly: quarterly.slice(-quarterlyLimit), annualTotal: annual.length, quarterlyTotal: quarterly.length };
+  const annual = comparablePeriods(obs, "annual");
+  const quarterly = comparablePeriods(obs, "quarterly");
+  const yearToDate = comparablePeriods(obs, "yearToDate");
+  return {
+    annual: annual.slice(-20), quarterly: quarterly.slice(-quarterlyLimit), yearToDate: yearToDate.slice(-quarterlyLimit),
+    annualTotal: annual.length, quarterlyTotal: quarterly.length, yearToDateTotal: yearToDate.length,
+  };
 }
 
 /**
@@ -432,7 +439,7 @@ function conceptPeriods(obs: SecXbrlObservation[], quarterlyLimit: number) {
 export function extractConceptData(
   facts: SecCompanyFacts,
   concept: string,
-): { concept: string; label: string; description: string; unit: string; annual: SecXbrlObservation[]; quarterly: SecXbrlObservation[]; annualTotal: number; quarterlyTotal: number } | null {
+): ({ concept: string; label: string; description: string; unit: string } & ReturnType<typeof conceptPeriods>) | null {
   const usgaap = facts.facts["us-gaap"];
   if (!usgaap) return null;
 
@@ -494,20 +501,32 @@ export function summarizeFinancials(facts: SecCompanyFacts): {
 }
 
 /**
- * Get the full reported time series of a single XBRL concept for one company
- * (companyconcept API). Smaller and faster than getCompanyFacts when you only
- * need one metric, and includes the `frame` field linking to the frames API.
+ * Get one XBRL concept, optionally filtered by observation end date (inclusive).
+ * Returns up to 20 annual, 12 quarterly and 12 year-to-date observations in one
+ * reported unit, with totals before those caps.
  */
 export async function getCompanyConcept(
   cik: string,
   tag: string,
   taxonomy = "us-gaap",
+  window: { startDate?: string; endDate?: string } = {},
 ): Promise<SecCompanyConcept | null> {
+  const { startDate, endDate } = window;
+  for (const date of [startDate, endDate]) {
+    if (date === undefined) continue;
+    const parsed = new Date(date);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(+parsed) || parsed.toISOString().slice(0, 10) !== date) {
+      throw new Error("SEC concept dates must be valid YYYY-MM-DD values.");
+    }
+  }
+  if (startDate && endDate && startDate > endDate) throw new Error("SEC concept start date must be on or before its end date.");
   const raw = await dataApi.get<{
     cik: number; entityName: string; taxonomy?: string; tag?: string;
     label?: string; description?: string; units: Record<string, SecXbrlObservation[]>;
   }>(`/api/xbrl/companyconcept/CIK${padCik(cik)}/${taxonomy}/${tag}.json`);
-  if (!raw || !raw.units) return null;
+  if (!raw?.units || typeof raw.units !== "object" || Array.isArray(raw.units)) {
+    throw new Error("SEC returned an invalid Company Concept response.");
+  }
   const unit = preferredUnit(raw.units);
   if (!unit) return null;
   return {
@@ -518,7 +537,8 @@ export async function getCompanyConcept(
     label: raw.label ?? tag,
     description: raw.description ?? "",
     unit,
-    ...conceptPeriods(raw.units[unit], 12),
+    ...conceptPeriods(raw.units[unit].filter(row => row.end &&
+      (!startDate || row.end >= startDate) && (!endDate || row.end <= endDate)), 12),
   };
 }
 

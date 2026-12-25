@@ -28,6 +28,7 @@ export interface OrangeBookProduct {
   approvalDate: string | null;
   marketingStatus: string; // RX / OTC / DISCN
   referenceListedDrug: boolean;
+  exclusivities: OrangeBookExclusivity[] | null;
 }
 
 export interface OrangeBookPatent {
@@ -42,7 +43,25 @@ export interface OrangeBookPatent {
   useCode: string | null;
 }
 
-interface Loaded { products: OrangeBookProduct[]; patents: OrangeBookPatent[] }
+export interface OrangeBookExclusivity {
+  applType: string;
+  applNo: string;
+  productNo: string;
+  code: string;
+  expires: string | null;
+}
+
+interface Loaded {
+  products: OrangeBookProduct[];
+  patents: OrangeBookPatent[];
+  exclusivities: OrangeBookExclusivity[] | null;
+  sourceLastModified: string;
+  fetchedAt: number;
+}
+
+function productKey(row: { applType: string; applNo: string; productNo: string }): string {
+  return `${row.applType}/${row.applNo}/${row.productNo}`;
+}
 
 /** Parse a tilde-delimited file into rows keyed by header name. */
 function parseTilde(text: string, fields: string[]): Record<string, string>[] {
@@ -61,11 +80,26 @@ function parseTilde(text: string, fields: string[]): Record<string, string>[] {
 }
 
 const snapshot = bulkSnapshot(async (): Promise<Loaded> => {
-  const { buffer } = await bulkDownload(URL, {}, 32 * 1024 * 1024);
-  const entries = unzipEntries(buffer, ["products.txt", "patent.txt"]);
+  const { buffer, lastModified } = await bulkDownload(URL, {}, 32 * 1024 * 1024);
+  const filenames = new Set(["products.txt", "patent.txt", "exclusivity.txt"]);
+  const entries = new Map([...unzipEntries(buffer, name => filenames.has(name.toLowerCase()))]
+    .map(([name, contents]) => [name.toLowerCase(), contents]));
   const prodRaw = entries.get("products.txt");
   const patRaw = entries.get("patent.txt");
   if (!prodRaw || !patRaw) throw new Error("orange-book: expected products.txt and patent.txt in the archive");
+  const exclRaw = entries.get("exclusivity.txt");
+  const exclusivities = exclRaw ? parseTilde(exclRaw.toString("utf8"),
+    ["Appl_Type", "Appl_No", "Product_No", "Exclusivity_Code", "Exclusivity_Date"]).map(r => ({
+    applType: r.Appl_Type, applNo: r.Appl_No, productNo: r.Product_No,
+    code: r.Exclusivity_Code, expires: r.Exclusivity_Date || null,
+  })) : null;
+  const byProduct = new Map<string, OrangeBookExclusivity[]>();
+  for (const entry of exclusivities ?? []) {
+    const key = productKey(entry);
+    const records = byProduct.get(key) ?? [];
+    records.push(entry);
+    byProduct.set(key, records);
+  }
 
   const products: OrangeBookProduct[] = parseTilde(prodRaw.toString("utf8"), ["Appl_No", "Ingredient", "Trade_Name"]).map(r => ({
     ingredient: r.Ingredient ?? "",
@@ -80,6 +114,9 @@ const snapshot = bulkSnapshot(async (): Promise<Loaded> => {
     approvalDate: r.Approval_Date || null,
     marketingStatus: r.Type ?? "",
     referenceListedDrug: (r.RLD ?? "").toLowerCase() === "yes",
+    exclusivities: exclusivities ? byProduct.get(productKey({
+      applType: r.Appl_Type, applNo: r.Appl_No, productNo: r.Product_No,
+    })) ?? [] : null,
   }));
   const patents: OrangeBookPatent[] = parseTilde(patRaw.toString("utf8"), ["Appl_No", "Patent_No"]).map(r => ({
     applType: r.Appl_Type ?? "",
@@ -94,36 +131,49 @@ const snapshot = bulkSnapshot(async (): Promise<Loaded> => {
   }));
 
   if (!products.length || !patents.length) throw new Error("orange-book: empty dataset");
-  return { products, patents };
+  return { products, patents, exclusivities, sourceLastModified: lastModified, fetchedAt: Date.now() };
 }, MEMO_TTL);
 
+function archiveCoverage(data: Loaded) {
+  return {
+    exclusivityAvailable: data.exclusivities !== null,
+    sourceLastModified: data.sourceLastModified || undefined,
+    snapshotFetchedAt: new Date(data.fetchedAt).toISOString(),
+    sourceFailed: Date.now() - data.fetchedAt >= MEMO_TTL,
+  };
+}
+
 /** Search approved products by trade name or active ingredient (substring). */
-export async function searchProducts(query: string, limit = 25): Promise<{ rows: OrangeBookProduct[]; total: number }> {
+export async function searchProducts(query: string, limit = 25) {
   const q = query.trim().toUpperCase();
   if (!q) throw new Error("Provide a trade name or active ingredient.");
-  const { products } = await snapshot.get();
+  const data = await snapshot.get();
   const exact: OrangeBookProduct[] = [];
   const partial: OrangeBookProduct[] = [];
-  for (const product of products) {
+  for (const product of data.products) {
     const trade = product.tradeName.toUpperCase();
     const ingredient = product.ingredient.toUpperCase();
     if (trade === q || ingredient === q || ingredient.split(";").some(chem => chem.trim() === q)) exact.push(product);
     else if (trade.includes(q) || ingredient.includes(q)) partial.push(product);
   }
   const rows = [...exact, ...partial];
-  return { rows: rows.slice(0, limit), total: rows.length };
+  return { rows: rows.slice(0, limit), total: rows.length, ...archiveCoverage(data) };
 }
 
 /** Patents (and expiry) listed for an application number. */
-export async function patentsForApplication(applNo: string): Promise<{ product: OrangeBookProduct | null; products: OrangeBookProduct[]; patents: OrangeBookPatent[] }> {
+export async function patentsForApplication(applNo: string) {
   const input = /^(?:(ANDA|NDA)\s*[-#]?\s*)?(\d{1,6})$/i.exec(applNo.trim());
   if (!input) throw new Error("Provide a one- to six-digit Orange Book application number, optionally prefixed with NDA or ANDA.");
   const no = input[2].padStart(6, "0");
   const type = input[1]?.toUpperCase()[0];
-  const { products, patents } = await snapshot.get();
-  const matchingProducts = products.filter(row => row.applNo === no && (!type || row.applType === type));
-  const matchingPatents = patents.filter(row => row.applNo === no && (!type || row.applType === type));
-  return { product: matchingProducts[0] ?? null, products: matchingProducts, patents: matchingPatents };
+  const data = await snapshot.get();
+  const matchesApplication = (row: { applNo: string; applType: string }) => row.applNo === no && (!type || row.applType === type);
+  const products = data.products.filter(matchesApplication);
+  return {
+    product: products[0] ?? null, products, patents: data.patents.filter(matchesApplication),
+    exclusivities: data.exclusivities?.filter(matchesApplication) ?? null,
+    ...archiveCoverage(data),
+  };
 }
 
 export function clearCache(): void {

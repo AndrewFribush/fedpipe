@@ -91,6 +91,7 @@ export interface NoaaDataPoint {
   datatype: string;
   station: string;
   value: number | null;
+  unit?: string;
 }
 
 // ─── Public API ──────────────────────────────────────────────────────
@@ -100,26 +101,14 @@ export async function listDatasets(): Promise<typeof DATASETS[number][]> {
   return [...DATASETS];
 }
 
-/** Resolve a bounding box (N,W,S,E) from a state code, lat/lon+radius, or explicit bbox. */
-function resolveBbox(opts: {
-  state?: string; bbox?: string; lat?: number; lon?: number; radiusKm?: number;
-}): string | undefined {
-  if (opts.bbox) return opts.bbox;
-  if (opts.state) {
-    const b = STATE_BBOX[opts.state.toUpperCase()];
-    if (b) return b.join(",");
-  }
-  if (opts.lat != null && opts.lon != null) {
-    const r = (opts.radiusKm ?? 50) / 111; // ~km per degree
-    return [opts.lat + r, opts.lon - r, opts.lat - r, opts.lon + r].map(n => n.toFixed(4)).join(",");
-  }
-  return undefined;
-}
+const EARTH_RADIUS_KM = 6371.0088;
+const RAD = Math.PI / 180;
+const STATION_PAGE_SIZE = 100;
+const MAX_STATION_CANDIDATES = 10_000;
 
-/** Search for weather stations by state, lat/lon, or explicit bounding box. */
-export async function searchStations(opts: {
+interface StationSearchOptions {
   state?: string;
-  bbox?: string;           // "north,west,south,east"
+  bbox?: string;
   lat?: number;
   lon?: number;
   radiusKm?: number;
@@ -127,29 +116,121 @@ export async function searchStations(opts: {
   startDate?: string;
   endDate?: string;
   limit?: number;
-}): Promise<NoaaStation[]> {
-  const bbox = resolveBbox(opts);
-  const data = await api.get<{ results?: any[] }>("/search/v1/data", {
-    dataset: nceiDataset(opts.dataset ?? "GHCND"),
-    bbox,
-    startDate: opts.startDate ?? "2020-01-01",
-    endDate: opts.endDate ?? new Date().toISOString().slice(0, 10),
-    limit: opts.limit ?? 25,
-    offset: 0,
-  });
-  return (data.results ?? []).map(r => {
-    const st = Array.isArray(r.stations) ? r.stations[0] : undefined;
-    const coords = r.centroid?.coordinates ?? r.location?.coordinates;
-    return {
-      id: st?.id ?? r.id ?? "",
-      name: st?.name ?? r.name ?? "",
-      longitude: Array.isArray(coords) ? Number(coords[0]) : null,
-      latitude: Array.isArray(coords) ? Number(coords[1]) : null,
-      mindate: r.startDate ?? null,
-      maxdate: r.endDate ?? null,
-      dataTypes: Array.isArray(r.dataTypes) ? r.dataTypes.map((d: any) => d.id ?? d).slice(0, 20) : [],
-    };
-  });
+}
+
+interface StationResult {
+  id?: string;
+  name?: string;
+  stations?: { id?: string; name?: string }[];
+  centroid?: number[] | { coordinates?: number[] };
+  location?: { coordinates?: number[] };
+  startDate?: string;
+  endDate?: string;
+  dataTypes?: (string | { id: string })[];
+}
+
+function radiusBoxes(lat: number, lon: number, radiusKm: number): string[] {
+  const arc = Math.min(Math.PI, radiusKm / EARTH_RADIUS_KM);
+  const north = Math.min(90, lat + arc / RAD);
+  const south = Math.max(-90, lat - arc / RAD);
+  const format = (west: number, east: number) => [north, west, south, east].join(",");
+  if (north === 90 || south === -90) return [format(-180, 180)];
+  const lonDelta = Math.asin(Math.min(1, Math.sin(arc) / Math.cos(lat * RAD))) / RAD;
+  const west = lon - lonDelta;
+  const east = lon + lonDelta;
+  if (west < -180) return [format(west + 360, 180), format(-180, east)];
+  if (east > 180) return [format(west, 180), format(-180, east - 360)];
+  return [format(west, east)];
+}
+
+function distanceKm(lat: number, lon: number, targetLat: number, targetLon: number): number {
+  const a = Math.sin((targetLat - lat) * RAD / 2) ** 2
+    + Math.cos(lat * RAD) * Math.cos(targetLat * RAD) * Math.sin((targetLon - lon) * RAD / 2) ** 2;
+  return 2 * EARTH_RADIUS_KM * Math.asin(Math.sqrt(Math.min(1, a)));
+}
+
+/** Search by approximate state box, explicit box, or great-circle radius. */
+export async function searchStations(opts: StationSearchOptions): Promise<NoaaStation[]> {
+  return (await queryStations(opts)).stations;
+}
+
+/** Search with the requested interval and candidate/limit coverage. */
+export async function queryStations(opts: StationSearchOptions) {
+  const startDate = opts.startDate ?? "2020-01-01";
+  const endDate = opts.endDate ?? new Date().toISOString().slice(0, 10);
+  if (startDate > endDate) throw new Error("NOAA station start date must be on or before the end date.");
+  const stateBox = opts.state && STATE_BBOX[opts.state.toUpperCase()];
+  if (opts.state && !stateBox && !opts.bbox) throw new Error("Provide a supported two-letter NOAA state code.");
+  const center = !opts.bbox && !stateBox && opts.lat != null && opts.lon != null
+    ? { lat: opts.lat, lon: opts.lon, radiusKm: opts.radiusKm ?? 50 } : undefined;
+  if (center && (!Number.isFinite(center.lat) || Math.abs(center.lat) > 90
+    || !Number.isFinite(center.lon) || Math.abs(center.lon) > 180
+    || !Number.isFinite(center.radiusKm) || center.radiusKm <= 0)) throw new Error("Provide valid NOAA coordinates and a positive radius in km.");
+
+  const boxes = center ? radiusBoxes(center.lat, center.lon, center.radiusKm)
+    : [opts.bbox ?? (stateBox ? stateBox.join(",") : undefined)];
+  const limit = opts.limit ?? 25;
+  if (!Number.isInteger(limit) || limit < 1) throw new Error("NOAA station limit must be a positive integer.");
+  const stations = new Map<string, NoaaStation>();
+  let candidatesChecked = 0;
+  let unlocatedCandidates = 0;
+  let scanComplete = true;
+
+  scan: for (const bbox of boxes) {
+    let offset = 0;
+    for (;;) {
+      const page = await api.get<{ results?: StationResult[]; count?: number; totalCount?: number }>("/search/v1/data", {
+        dataset: nceiDataset(opts.dataset ?? "GHCND"),
+        bbox, startDate, endDate, limit: STATION_PAGE_SIZE, offset,
+      });
+      if (!Array.isArray(page?.results) || page.results.some(row => !row || typeof row !== "object")) {
+        throw new Error("NOAA returned an invalid station search response.");
+      }
+      // NCEI reports the filtered candidate count separately from the index-wide totalCount.
+      const candidateCount = page.count ?? page.totalCount;
+      for (const row of page.results) {
+        const st = row.stations?.[0];
+        const coords = Array.isArray(row.centroid) ? row.centroid : row.centroid?.coordinates ?? row.location?.coordinates;
+        const [lon, lat] = Array.isArray(coords) ? coords : [];
+        const id = st?.id ?? row.id ?? "";
+        candidatesChecked++;
+        if (center) {
+          if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+            unlocatedCandidates++;
+            continue;
+          }
+          if (distanceKm(center.lat, center.lon, lat, lon) > center.radiusKm) continue;
+        }
+        if (!stations.has(id)) stations.set(id, {
+          id, name: st?.name ?? row.name ?? "",
+          longitude: Number.isFinite(lon) ? lon : null, latitude: Number.isFinite(lat) ? lat : null,
+          mindate: row.startDate ?? null, maxdate: row.endDate ?? null,
+          dataTypes: (row.dataTypes ?? []).map(d => typeof d === "string" ? d : d.id).slice(0, 20),
+        });
+      }
+      offset += page.results.length;
+      if (candidateCount != null && candidateCount > offset && !page.results.length) {
+        throw new Error("NOAA station search ended before all advertised candidates were received.");
+      }
+      const finishedBox = candidateCount != null ? offset >= candidateCount : page.results.length < STATION_PAGE_SIZE;
+      if (stations.size > limit || candidatesChecked >= MAX_STATION_CANDIDATES) {
+        scanComplete = finishedBox && bbox === boxes.at(-1) && candidateCount !== MAX_STATION_CANDIDATES;
+        break scan;
+      }
+      if (finishedBox) break;
+    }
+  }
+  return {
+    stations: [...stations.values()].slice(0, limit), startDate, endDate, radiusKm: center?.radiusKm,
+    candidatesChecked, unlocatedCandidates, matched: stations.size, scanComplete, truncated: stations.size > limit || !scanComplete,
+  };
+}
+
+/** Known measurement units for NCEI responses with units=standard. */
+function standardUnit(datatype: string): string | undefined {
+  if (/^(?:TMAX|TMIN|TAVG|TOBS|EMXT|EMNT)$/.test(datatype)) return "°F";
+  if (/^(?:PRCP|SNOW|SNWD)$/.test(datatype)) return "inches";
+  return undefined;
 }
 
 /** Get climate observations for a station (keyless). Returns long-format points. */
@@ -173,14 +254,17 @@ export async function getClimateData(opts: {
     units: "standard",
   });
 
+  if (!Array.isArray(rows) || rows.some(row => !row || typeof row.DATE !== "string" || !row.DATE)) {
+    throw new Error("NOAA returned an invalid climate data response.");
+  }
   const points: NoaaDataPoint[] = [];
-  for (const row of Array.isArray(rows) ? rows : []) {
+  for (const row of rows) {
     const date = row.DATE;
     const sta = row.STATION ?? station;
     for (const [k, v] of Object.entries(row)) {
       if (k === "DATE" || k === "STATION" || v === "" || v == null) continue;
       const num = Number(v);
-      points.push({ date, datatype: k, station: sta, value: Number.isNaN(num) ? null : num });
+      points.push({ date, datatype: k, station: sta, value: Number.isFinite(num) && String(v).trim() ? num : null, unit: standardUnit(k) });
     }
   }
   const limit = opts.limit ?? 1000;

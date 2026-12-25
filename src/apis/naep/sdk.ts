@@ -299,7 +299,7 @@ export async function getScores(opts: {
   };
   if (opts.categoryindex) params.categoryindex = opts.categoryindex;
   if (opts.stackType) params.StackType = opts.stackType;
-  return api.get<NaepResponse>("/Dataservice/GetAdhocData.aspx", params);
+  return requestNaep(params);
 }
 
 /** Get achievement level percentages (Below Basic, Basic, Proficient, Advanced). */
@@ -318,10 +318,10 @@ export async function getAchievementLevels(opts: {
     subscale: resolved.subscale,
     variable: opts.variable || "TOTAL",
     jurisdiction: opts.jurisdiction || "NP",
-    stattype: "ALC:BB,ALC:AB,ALC:AP,ALC:AD",
+    stattype: "ALC:BB,ALD:BA,ALD:PR,ALD:AD",
     Year: opts.year || "Current",
   };
-  return api.get<NaepResponse>("/Dataservice/GetAdhocData.aspx", params);
+  return requestNaep(params);
 }
 
 /** Compare scores across years (significance testing).
@@ -344,7 +344,7 @@ export async function compareAcrossYears(opts: {
     stattype: "MN:MN",
     Year: opts.years,
   };
-  return api.get<NaepResponse>("/Dataservice/GetAdhocData.aspx", params);
+  return requestNaep(params);
 }
 
 /** Compare scores across jurisdictions (states/districts).
@@ -367,7 +367,7 @@ export async function compareAcrossJurisdictions(opts: {
     stattype: "MN:MN",
     Year: opts.year || "Current",
   };
-  return api.get<NaepResponse>("/Dataservice/GetAdhocData.aspx", params);
+  return requestNaep(params);
 }
 
 /** Compare scores across demographic groups (race, gender, etc.).
@@ -392,7 +392,7 @@ export async function compareAcrossGroups(opts: {
     Year: opts.year || "Current",
   };
   if (opts.categoryindex) params.categoryindex = opts.categoryindex;
-  return api.get<NaepResponse>("/Dataservice/GetAdhocData.aspx", params);
+  return requestNaep(params);
 }
 
 /** Gap between year changes across jurisdictions.
@@ -415,7 +415,7 @@ export async function gapYearAcrossJurisdictions(opts: {
     stattype: "MN:MN",
     Year: opts.years,
   };
-  return api.get<NaepResponse>("/Dataservice/GetAdhocData.aspx", params);
+  return requestNaep(params);
 }
 
 /** Gap of demographic group differences across years.
@@ -438,7 +438,7 @@ export async function gapVariableAcrossYears(opts: {
     stattype: "MN:MN",
     Year: opts.years,
   };
-  return api.get<NaepResponse>("/Dataservice/GetAdhocData.aspx", params);
+  return requestNaep(params);
 }
 
 /** Gap of demographic group differences across jurisdictions.
@@ -461,7 +461,7 @@ export async function gapVariableAcrossJurisdictions(opts: {
     stattype: "MN:MN",
     Year: opts.year || "Current",
   };
-  return api.get<NaepResponse>("/Dataservice/GetAdhocData.aspx", params);
+  return requestNaep(params);
 }
 
 /** List available independent variables for a subject and cohort/year.
@@ -510,8 +510,16 @@ export async function getAvailableVariables(opts: {
     cohort: String(opts.cohort),
     Year: opts.years,
   };
-  const raw = await api.getText("/Dataservice/GetAdhocData.aspx", params);
-  return parseNaepJson<NaepResponse>(raw);
+  return requestNaep(params, true);
+}
+
+async function requestNaep(params: Record<string, string>, repairJson = false): Promise<NaepResponse> {
+  const path = "/Dataservice/GetAdhocData.aspx";
+  const response = repairJson ? parseNaepJson<NaepResponse>(await api.getText(path, params)) : await api.get<NaepResponse>(path, params);
+  if (typeof response?.status !== "number") throw new Error("NAEP returned an invalid status.");
+  if (response.status !== 200) throw new Error(`NAEP application error (status ${response.status}) for ${params.type}.`);
+  if (!Array.isArray(response.result)) throw new Error("NAEP returned an invalid result envelope.");
+  return response;
 }
 
 /**

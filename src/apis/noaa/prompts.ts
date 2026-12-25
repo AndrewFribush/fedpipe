@@ -13,11 +13,9 @@ export const prompts: InputPrompt<any, any>[] = [
     ],
     load: async (args: any) => { const location = args?.location; return (
       `Analyze climate trends${location ? ` for ${location}` : " nationally"}:\n\n` +
-      "1. Use noaa_locations to find the location ID (category 'ST' for states)\n" +
-      "2. Use noaa_stations to find stations in that location with dataset GSOM (monthly summary)\n" +
-      "3. Use noaa_climate_data with GSOM dataset for TAVG (temperature) and PRCP (precipitation) for the last 10 years\n" +
-      "4. Compare recent years to historical averages\n\n" +
-      "Present temperature and precipitation trends. Note: NOAA values are scaled (temps ×10, precip ×100).\n" +
+      "1. Use noaa_stations with a two-letter state code or coordinates and dataset GSOM (monthly summary). Set the archive search dates to cover the period of interest.\n" +
+      "2. Use noaa_climate_data with GSOM for TAVG (temperature in °F) and PRCP (precipitation in inches) for the last 10 years. Use the returned standard-unit values directly.\n" +
+      "3. Compare recent years to historical averages, using the same months and stations. Report the dates shown, gaps, and any truncation.\n\n" +
       "If energy data would add context, use eia_state_energy for the same state."
     ); },
   },

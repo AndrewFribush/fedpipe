@@ -64,6 +64,7 @@ export interface CategoryItem {
 /** State Spending Detail. */
 export interface StateSpendingDetail {
   fiscalYear: number;
+  scope: "place_of_performance";
   populationYear: number | null;
   medianHouseholdIncomeYear: number | null;
   name: string | null;
@@ -78,7 +79,7 @@ export interface StateSpendingDetail {
 /** State Spending Summary. */
 export interface StateSpendingSummary {
   name: string | null;
-  amount: number;
+  amount: number | null;
   perCapita: number | null;
   population: number | null;
 }
@@ -155,8 +156,11 @@ export const stateFips = {
 
 /** Get the current federal fiscal year (Oct 1 – Sep 30). */
 export function currentFiscalYear(): number {
-  const now = new Date();
-  return now.getUTCFullYear() + Number(now.getUTCMonth() >= 9);
+  return fiscalYearFor(new Date());
+}
+
+function fiscalYearFor(date: Date): number {
+  return date.getUTCFullYear() + Number(date.getUTCMonth() >= 9);
 }
 
 /** Resolve an award_type string to API codes. */
@@ -220,8 +224,10 @@ export async function searchAwards(params: {
   if (params.state) filters.place_of_performance_locations = [{ country: "USA", state: params.state.toUpperCase() }];
 
   // Date range — API minimum is 2007-10-01
-  const fy = currentFiscalYear();
-  const requestedPeriod = dateWindow(params.startDate || `${fy - 1}-10-01`, params.endDate || calendarDay(new Date()));
+  const endDate = params.endDate || calendarDay(new Date());
+  dateWindow(endDate, endDate);
+  const fy = fiscalYearFor(new Date(endDate));
+  const requestedPeriod = dateWindow(params.startDate || `${fy - 1}-10-01`, endDate);
   const period = dateWindow(requestedPeriod.start_date < "2007-10-01" ? "2007-10-01" : requestedPeriod.start_date, requestedPeriod.end_date);
   filters.time_period = [period];
 
@@ -302,15 +308,17 @@ export async function queryAgencySpending(params: AgencySpendingOptions) {
 export async function spendingByState(params: {
   state?: string;
   fiscalYear?: number;
-}): Promise<{ detail: StateSpendingDetail } | { states: StateSpendingSummary[] }> {
+}): Promise<{ detail: StateSpendingDetail } | { states: StateSpendingSummary[]; scope: "place_of_performance" }> {
   const fy = params.fiscalYear ?? currentFiscalYear();
   if (params.state) {
     const fips = (stateFips as Record<string, string>)[params.state.toUpperCase()];
     const path = `/recipient/state/${fips || params.state.toUpperCase()}/`;
     const res = await api.get<Record<string, unknown>>(path, { year: fy });
+    if (!res || typeof res.name !== "string") throw new Error("USAspending returned an invalid state profile.");
     return {
       detail: {
         fiscalYear: fy,
+        scope: "place_of_performance",
         populationYear: numeric(res.pop_year),
         medianHouseholdIncomeYear: numeric(res.mhi_year),
         name: (res.name as string) || null,
@@ -334,17 +342,15 @@ export async function spendingByState(params: {
     },
   );
 
-  const sorted = (res.results ?? []).sort(
-    (a, b) => Number(b.aggregated_amount || 0) - Number(a.aggregated_amount || 0),
-  );
-
+  if (!Array.isArray(res?.results)) throw new Error("USAspending returned an invalid state geography response.");
   return {
-    states: sorted.map(r => ({
+    scope: "place_of_performance",
+    states: res.results.map(r => ({
       name: (r.display_name as string) || (r.shape_code as string) || null,
-      amount: Number(r.aggregated_amount || 0),
+      amount: numeric(r.aggregated_amount),
       perCapita: numeric(r.per_capita),
       population: numeric(r.population),
-    })),
+    })).sort((a, b) => (b.amount ?? -Infinity) - (a.amount ?? -Infinity)),
   };
 }
 

@@ -1216,7 +1216,7 @@ export const ENDPOINTS: EndpointInfo[] = [
     slug: "/top-treasury-offset-program/",
     dataTable: "Treasury Offset Program",
     endpoint: "/v1/debt/treasury_offset_program",
-    description: "Federal payments offset to pay delinquent debts.",
+    description: "Federal payments offset to pay delinquent debts. For state-level records filter by state_cd, for example state_cd:eq:AK. net_offset_amt is in U.S. dollars.",
   },
 
   // ── Treasury Report on Receivables (TROR) ── 5 tables ────────────────

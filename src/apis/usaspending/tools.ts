@@ -29,7 +29,7 @@ export const tools: Tool<any, any>[] = [
       agency: z.string().optional().describe("Awarding agency name, e.g. 'Department of Defense'"),
       recipient: z.string().optional().describe("Recipient/company name to search for"),
       state: z.string().optional().describe("Two-letter state code, e.g. 'CA', 'TX'"),
-      start_date: z.string().optional().describe("Start date YYYY-MM-DD (default: current FY). Earliest: 2007-10-01"),
+      start_date: z.string().optional().describe("Start date YYYY-MM-DD (defaults to the start of the fiscal year containing end_date). Earliest: 2007-10-01"),
       end_date: z.string().optional().describe("End date YYYY-MM-DD (default: today)"),
       min_amount: z.number().optional().describe("Minimum award amount in dollars"),
       max_amount: z.number().optional().describe("Maximum award amount in dollars"),
@@ -81,7 +81,7 @@ export const tools: Tool<any, any>[] = [
   {
     name: "usa_spending_by_state",
     description:
-      "Get federal spending by state or territory. Shows total awards and per-capita spending.",
+      "Get federal spending by state or territory, based on place of performance. The single-state view also returns state profile details. Amounts are in USD.",
     annotations: { title: "USAspending: Spending by State", readOnlyHint: true },
     parameters: z.object({
       state: z.string().optional().describe("Two-letter state code (e.g. 'CA'). Omit for all states."),
@@ -93,17 +93,19 @@ export const tools: Tool<any, any>[] = [
       if ("detail" in result) {
         const d = result.detail;
         return recordResponse(
-          `Federal spending: ${d.name || state}, FY ${d.fiscalYear}, place of performance. ` +
+          `Federal spending: ${d.name || state}, FY ${d.fiscalYear}, place of performance (USAspending state profile). ` +
           `Awards ${d.totalAwards == null ? "unavailable" : `$${d.totalAwards.toLocaleString()}`}` +
-          (d.perCapita == null ? "" : `, $${d.perCapita.toLocaleString()} per capita`),
+          (d.perCapita == null ? "" : `, $${d.perCapita.toLocaleString()} per capita`) +
+          ".",
           d,
+          { scope: d.scope, unit: "USD" },
         );
       }
 
       const fy = fiscal_year || currentFiscalYear();
       return tableResponse(
-        `Federal spending by state FY ${fy}, place of performance: ${result.states.length} states and territories returned`,
-        { rows: result.states, meta: { fiscalYear: fy, scope: "place_of_performance" } },
+        `Federal spending by state FY ${fy}, place of performance: ${result.states.length} states and territories returned (USD)`,
+        { rows: result.states, meta: { fiscalYear: fy, scope: result.scope, unit: "USD" } },
       );
     },
   },

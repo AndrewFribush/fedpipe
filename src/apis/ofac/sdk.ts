@@ -15,6 +15,8 @@ import { bulkDownload, bulkSnapshot, csvRecords } from "../../shared/bulk.js";
 const EXPORTS = "https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports";
 const SDN_URL = `${EXPORTS}/SDN.CSV`;
 const ALIAS_URL = `${EXPORTS}/ALT.CSV`;
+const HOUR_MS = 60 * 60 * 1000;
+const SNAPSHOT_TTL_MS = 6 * HOUR_MS;
 
 /** One SDN entry. The CSV is headerless; columns are the standard SDN layout. */
 export interface SdnEntry {
@@ -37,7 +39,7 @@ function mapRow(r: string[]): SdnEntry {
     id: (r[0] ?? "").trim(),
     name: (r[1] ?? "").trim(),
     type: typeRaw ? typeRaw.toLowerCase() : "entity",
-    programs: (clean(r[3]) ?? "").split(/;\s*|\s*\|\s*/).map(s => s.trim()).filter(Boolean),
+    programs: (clean(r[3]) ?? "").split(/;|\||\]\s*\[/).map(s => s.replace(/^\s*\[|\]\s*$/g, "").trim()).filter(Boolean),
     title: clean(r[4]),
     remarks: clean(r[11]),
   };
@@ -79,8 +81,8 @@ const snapshot = bulkSnapshot(async () => {
   }
   const aliasCount = [...aliases.values()].reduce((count, names) => count + names.size, 0);
   if (!rows.length || !aliasCount) throw new Error("OFAC screening requires usable SDN.CSV and ALT.CSV exports.");
-  return { rows, aliases, aliasCount, unlinkedAliases };
-}, 6 * 60 * 60 * 1000);
+  return { rows, aliases, aliasCount, unlinkedAliases, fetchedAt: Date.now() };
+}, SNAPSHOT_TTL_MS);
 const entries = snapshot.get;
 
 function nameTokens(name: string): string[] {
@@ -90,11 +92,13 @@ function nameTokens(name: string): string[] {
 /** Search primary names and aliases by whole tokens in any order. */
 export async function searchSdn(query: string, limit = 25): Promise<{
   matches: (SdnEntry & { matchedAliases: string[] })[]; total: number; listSize: number; aliasCount: number; unlinkedAliases: number;
+  sourceFailed: boolean; snapshotFetchedAt: string; snapshotAgeHours: number;
 }> {
   const tokens = nameTokens(query);
   if (!tokens.length) throw new Error("Provide a name containing letters or numbers for OFAC screening.");
   if (!Number.isInteger(limit) || limit < 1) throw new Error("OFAC match limit must be a positive integer.");
-  const { rows, aliases, aliasCount, unlinkedAliases } = await entries();
+  const { rows, aliases, aliasCount, unlinkedAliases, fetchedAt } = await entries();
+  const ageMs = Math.max(0, Date.now() - fetchedAt);
   const matchesName = (name: string) => {
     const words = nameTokens(name);
     return tokens.every(token => words.includes(token));
@@ -103,7 +107,12 @@ export async function searchSdn(query: string, limit = 25): Promise<{
     const matchedAliases = [...(aliases.get(entry.id) ?? [])].filter(matchesName);
     return matchedAliases.length || matchesName(entry.name) ? [{ ...entry, matchedAliases }] : [];
   });
-  return { matches: matches.slice(0, limit), total: matches.length, listSize: rows.length, aliasCount, unlinkedAliases };
+  return {
+    matches: matches.slice(0, limit), total: matches.length, listSize: rows.length, aliasCount, unlinkedAliases,
+    sourceFailed: ageMs >= SNAPSHOT_TTL_MS,
+    snapshotFetchedAt: new Date(fetchedAt).toISOString(),
+    snapshotAgeHours: ageMs / HOUR_MS,
+  };
 }
 
 export function clearCache(): void {

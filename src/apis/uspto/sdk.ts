@@ -59,11 +59,16 @@ export const trialTypeCodes = {
 // ─── Types ───────────────────────────────────────────────────────────
 
 /** Generic ODP API search response wrapper. */
+export interface OdpFacetBucket {
+  value: string;
+  count: number;
+}
+
 export interface OdpSearchResult {
   count: number;
   requestIdentifier?: string;
   results: Record<string, unknown>[];
-  facets?: Record<string, { value: string; count: number }[]>;
+  facets?: Record<string, OdpFacetBucket[]>[];
 }
 
 /** ODP POST search filter: narrows results by field value(s). */
@@ -141,16 +146,25 @@ export async function searchApplications(params: {
   limit?: number;
   facets?: string[];
 }): Promise<OdpSearchResult> {
-  const res = await api.post<Record<string, unknown>>(
+  const res = await api.post<{
+    count?: number;
+    requestIdentifier?: string;
+    patentFileWrapperDataBag?: Record<string, unknown>[];
+    facets?: OdpSearchResult["facets"];
+  }>(
     "/api/v1/patent/applications/search",
     buildSearchBody(params),
   );
+  if (!Number.isSafeInteger(res?.count) || res.count! < 0 ||
+      (res.patentFileWrapperDataBag === undefined ? res.count !== 0 : !Array.isArray(res.patentFileWrapperDataBag))) {
+    throw new Error("USPTO returned an invalid patent application search response.");
+  }
 
   return {
-    count: Number(res.count ?? 0),
-    requestIdentifier: res.requestIdentifier as string | undefined,
-    results: Array.isArray(res.patentFileWrapperDataBag) ? res.patentFileWrapperDataBag : [],
-    facets: res.facets as Record<string, { value: string; count: number }[]> | undefined,
+    count: res.count!,
+    requestIdentifier: res.requestIdentifier,
+    results: res.patentFileWrapperDataBag ?? [],
+    facets: res.facets,
   };
 }
 

@@ -25,53 +25,37 @@ import { listResponse, recordResponse, emptyResponse } from "../../shared/respon
 
 // â”€â”€â”€ Helpers for building structured POST params from tool inputs â”€â”€â”€â”€
 
-/** Parse "field value1,value2" into an OdpFilter. */
-function parseFilter(s: string): OdpFilter | null {
-  const idx = s.indexOf(" ");
-  if (idx <= 0) return null;
-  const name = s.substring(0, idx);
-  const vals = s.substring(idx + 1).split(",").map((v) => v.trim()).filter(Boolean);
-  return vals.length ? { name, value: vals } : null;
+/** Parse "field value1,value2" into ODP filters. */
+function parseFilters(entries?: string[]): OdpFilter[] | undefined {
+  return entries?.map((entry, i) => {
+    const match = /^([\w.]+)\s+(.+)$/.exec(entry.trim());
+    const values = match?.[2].split(",").map(value => value.trim());
+    if (!match || !values?.every(Boolean)) {
+      throw new Error(`USPTO filters entry ${i + 1}: expected 'field value1,value2'.`);
+    }
+    return { name: match[1], value: values };
+  });
 }
 
-/** Parse "field from:to" into an OdpRangeFilter. */
-function parseRangeFilter(s: string): OdpRangeFilter | null {
-  const idx = s.indexOf(" ");
-  if (idx <= 0) return null;
-  const field = s.substring(0, idx);
-  const range = s.substring(idx + 1);
-  const colonIdx = range.indexOf(":");
-  if (colonIdx <= 0) return null;
-  return { field, valueFrom: range.substring(0, colonIdx), valueTo: range.substring(colonIdx + 1) };
+/** Parse "field from:to" into ODP range filters. */
+function parseRangeFilters(entries?: string[]): OdpRangeFilter[] | undefined {
+  return entries?.map((entry, i) => {
+    const match = /^([\w.]+)\s+([^:]+):([^:]+)$/.exec(entry.trim());
+    const from = match?.[2].trim();
+    const to = match?.[3].trim();
+    if (!match || !from || !to) {
+      throw new Error(`USPTO range_filters entry ${i + 1}: expected 'field from:to'.`);
+    }
+    return { field: match[1], valueFrom: from, valueTo: to };
+  });
 }
 
-/** Parse "field order" into an OdpSort. */
-function parseSort(s: string): OdpSort | null {
-  const parts = s.trim().split(/\s+/);
-  if (parts.length < 2) return null;
-  const order = parts[parts.length - 1].toLowerCase();
-  if (order !== "asc" && order !== "desc") return null;
-  return { field: parts.slice(0, -1).join(" "), order };
-}
-
-function parseFilters(arr?: string[]): OdpFilter[] | undefined {
-  if (!arr?.length) return undefined;
-  const result: OdpFilter[] = [];
-  for (const s of arr) { const f = parseFilter(s); if (f) result.push(f); }
-  return result.length ? result : undefined;
-}
-
-function parseRangeFilters(arr?: string[]): OdpRangeFilter[] | undefined {
-  if (!arr?.length) return undefined;
-  const result: OdpRangeFilter[] = [];
-  for (const s of arr) { const r = parseRangeFilter(s); if (r) result.push(r); }
-  return result.length ? result : undefined;
-}
-
-function parseSorts(s?: string): OdpSort[] | undefined {
-  if (!s) return undefined;
-  const parsed = parseSort(s);
-  return parsed ? [parsed] : undefined;
+/** Parse "field order" into an ODP sort. */
+function parseSorts(entry?: string): OdpSort[] | undefined {
+  if (entry === undefined) return undefined;
+  const match = /^([\w.]+)\s+(asc|desc)$/i.exec(entry.trim());
+  if (!match) throw new Error("USPTO sort: expected 'field order' with 'asc' or 'desc'.");
+  return [{ field: match[1], order: match[2].toLowerCase() as "asc" | "desc" }];
 }
 
 /**
@@ -114,7 +98,7 @@ export const tools: Tool<any, any>[] = [
       filters: z.array(z.string()).optional().describe("Array of filters as 'field value1,value2' strings - e.g. ['applicationMetaData.applicationTypeCode UTL,DES', 'applicationMetaData.entityStatusData.businessEntityStatusCategory Small']. Each entry adds an AND-combined filter; multiple values within a filter act as OR."),
       range_filters: z.array(z.string()).optional().describe("Array of range filters as 'field from:to' strings - e.g. ['applicationMetaData.grantDate 2020-01-01:2024-12-31', 'applicationMetaData.applicationStatusCode 150:200']. Valid for date and number fields only."),
       sort: z.string().optional().describe("Sort as 'field order' - e.g. 'applicationMetaData.filingDate desc'. Default: filingDate desc. Text fields cannot be sorted."),
-      fields: z.array(z.string()).optional().describe("Fields to include in response - e.g. ['applicationNumberText', 'applicationMetaData.patentNumber', 'applicationMetaData.filingDate']. Omit for all fields. Supports wildcards like '*Date*'."),
+      fields: z.array(z.string()).optional().describe("Fields to include in response - e.g. ['applicationNumberText', 'applicationMetaData.patentNumber', 'applicationMetaData.filingDate']. Omit for a search summary that excludes eventDataBag and other bulky bags. Request eventDataBag explicitly for prosecution events. Supports wildcards like '*Date*'."),
       offset: z.number().optional().describe("Starting position (default 0)"),
       limit: z.number().default(25).describe("Results per page (default 25)"),
       facets: z.array(z.string()).optional().describe("Fields to aggregate - e.g. ['applicationMetaData.applicationTypeLabelName', 'applicationMetaData.applicationStatusCode']. Text fields not supported."),
@@ -135,23 +119,23 @@ export const tools: Tool<any, any>[] = [
         facets: args.facets,
       });
 
+      const meta = {
+        facets: result.facets,
+        offset: args.offset ?? 0,
+        total: result.count,
+        fields: args.fields,
+        omittedFields: args.fields?.length ? undefined : [...NOISE_BAGS],
+      };
       if (!result.results.length) {
-        return emptyResponse("No patent applications found matching the criteria.");
+        return emptyResponse(`No applications on this page (offset ${meta.offset}, ${result.count} total matches).`, meta);
       }
 
-      // With no explicit `fields`, the API returns every field — including the
-      // huge prosecution/attorney/continuity bags. Strip those so a page of
-      // results fits in context; a caller who scoped `fields` gets it verbatim.
-      const items = args.fields ? result.results : result.results.map(briefApplication);
-
-      const response = listResponse(
-        `Found ${result.count.toLocaleString()} application(s), showing ${result.results.length}`,
-        { items, total: result.count },
+      const items = args.fields?.length ? result.results : result.results.map(briefApplication);
+      const scope = args.fields?.length ? "" : " Search summary omits prosecution events and other bulky fields.";
+      return listResponse(
+        `Found ${result.count.toLocaleString()} application(s), showing ${items.length} at offset ${meta.offset}.${scope}`,
+        { items, total: result.count, meta },
       );
-      if (result.facets) {
-        (response as any).facets = result.facets;
-      }
-      return response;
     },
   },
   {

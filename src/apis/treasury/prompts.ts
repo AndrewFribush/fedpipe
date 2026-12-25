@@ -25,14 +25,15 @@ export const prompts: InputPrompt<any, any>[] = [
     load: async (args: any) => {
       const defaultDate = new Date();
       defaultDate.setFullYear(defaultDate.getFullYear() - 1);
-      const startStr = args.start_date || defaultDate.toISOString().split("T")[0];
+      const startStr = args?.start_date || defaultDate.toISOString().split("T")[0];
+      const fields = "record_date,tot_pub_debt_out_amt,debt_held_public_amt,intragov_hold_amt";
       return (
         `Analyze the U.S. national debt trend since ${startStr}.\n\n` +
         `== DEBT DATA ==\n` +
-        `1. Query /v2/accounting/od/debt_to_penny with filter=record_date:gte:${startStr}, sort=-record_date, page_size=50, fields=record_date,tot_pub_debt_out_amt,debt_held_public_amt,intragov_hold_amt\n` +
-        `2. Calculate the change from the earliest to latest record\n` +
-        `3. Show the trend — is debt increasing or decreasing?\n` +
-        `4. Break down by debt held by public vs intragovernmental holdings\n\n` +
+        `1. For the earliest available record, use query_fiscal_data on /v2/accounting/od/debt_to_penny with filter=record_date:gte:${startStr}, sort=record_date, page_size=1, fields=${fields}\n` +
+        `2. For the latest available record, use query_fiscal_data on /v2/accounting/od/debt_to_penny with filter=record_date:gte:${startStr}, sort=-record_date, page_size=1, fields=${fields}\n` +
+        `3. Show both record dates and debt amounts in U.S. dollars. Calculate the change only if both queries succeeded and returned distinct dates.\n` +
+        `4. Break down the change by debt held by the public and intragovernmental holdings. For a trend within the period, request and page through intermediate records.\n\n` +
         `== LEGISLATIVE CONTEXT ==\n` +
         `5. Use congress_search_bills for 'debt ceiling' or 'appropriations' to find relevant legislation\n` +
         `6. Use congress_house_votes and congress_senate_votes to show how each party voted on debt-related bills\n` +
