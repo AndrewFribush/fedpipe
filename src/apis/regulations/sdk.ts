@@ -156,6 +156,9 @@ export async function getDocument(documentId: string): Promise<RegulationsDetail
 
 /**
  * Search for public comments on regulatory documents.
+ * Continue past the 5,000-record window using sort "lastModifiedDate,documentId".
+ * Use the last record's modification timestamp as an inclusive lower bound in
+ * Eastern time (YYYY-MM-DD HH:mm:ss), restart at page 1, and deduplicate by ID.
  */
 export async function searchComments(opts: {
   searchTerm?: string;
@@ -165,11 +168,16 @@ export async function searchComments(opts: {
   postedDate?: string;
   postedDateGe?: string;
   postedDateLe?: string;
+  lastModifiedDateGe?: string;
+  lastModifiedDateLe?: string;
   sort?: string;
   pageSize?: number;
   pageNumber?: number;
 } = {}): Promise<RegulationsListResponse<RegulationsComment>> {
-  return api.get<RegulationsListResponse<RegulationsComment>>("/comments", {
+  if (opts.pageNumber !== undefined && (!Number.isSafeInteger(opts.pageNumber) || opts.pageNumber < 1 || opts.pageNumber > 20)) {
+    throw new Error("Regulations.gov comments accept pages 1 through 20. Continue with sort lastModifiedDate,documentId and an inclusive lastModifiedDateGe filter.");
+  }
+  const result = await api.get<RegulationsListResponse<RegulationsComment>>("/comments", {
     "filter[searchTerm]": opts.searchTerm,
     "filter[agencyId]": opts.agencyId,
     "filter[docketId]": opts.docketId,
@@ -177,10 +185,16 @@ export async function searchComments(opts: {
     "filter[postedDate]": opts.postedDate,
     "filter[postedDate][ge]": opts.postedDateGe,
     "filter[postedDate][le]": opts.postedDateLe,
+    "filter[lastModifiedDate][ge]": opts.lastModifiedDateGe,
+    "filter[lastModifiedDate][le]": opts.lastModifiedDateLe,
     sort: opts.sort,
     "page[size]": opts.pageSize ? Math.max(5, opts.pageSize) : undefined, // API minimum is 5
     "page[number]": opts.pageNumber,
   });
+  if (!Array.isArray(result?.data) || result.data.some(comment => typeof comment?.id !== "string" || !comment.attributes)) {
+    throw new Error("Regulations.gov: unexpected comments response shape");
+  }
+  return result;
 }
 
 /**

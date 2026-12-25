@@ -33,11 +33,13 @@ function hitToRecord(h: CaseHit, type: string): Record<string, unknown> {
   return rec;
 }
 
+const resultKinds = { o: "opinions", d: "dockets", r: "filed documents" } as const;
+
 export const tools: Tool<any, any>[] = [
   {
     name: "courts_search",
     description:
-      "Search U.S. court records via CourtListener: 10M+ judicial opinions (type 'o') and the RECAP mirror of PACER dockets (type 'd'). Find lawsuits by party name, case law by topic, or filings in a specific court. Supports fielded queries like caseName:tesla and date bounds. Keyless.",
+      "Search U.S. court records via CourtListener: 10M+ judicial opinions (type 'o') and the RECAP mirror of PACER dockets (type 'd') and filed documents (type 'r'). The tool shows one page. The SDK supports continuing the search. Find lawsuits by party name, case law by topic, or filings in a specific court. Supports fielded queries like caseName:tesla and date bounds. Keyless.",
     annotations: { title: "Courts: Search Cases", readOnlyHint: true },
     parameters: z.object({
       query: z.string().describe("Search terms — party name, topic, or fielded query like 'caseName:Boeing' or '\"737 MAX\" fraud'"),
@@ -46,21 +48,28 @@ export const tools: Tool<any, any>[] = [
       filed_after: z.string().optional().describe("Earliest filing date, YYYY-MM-DD"),
       filed_before: z.string().optional().describe("Latest filing date, YYYY-MM-DD"),
       order_by: z.string().optional().describe("'score desc' (default), 'dateFiled desc' (newest), 'citeCount desc' (most-cited, opinions only)"),
-      limit: z.number().int().max(20).default(10).describe("Max results shown (default 10; the API pages at 20)"),
+      limit: z.number().int().min(1).max(20).default(10).describe("Max results shown (default 10; the API pages at 20)"),
     }),
     execute: async (args) => {
       const res = await searchCases({
         query: args.query, type: args.type, court: args.court,
         filedAfter: args.filed_after, filedBefore: args.filed_before, orderBy: args.order_by,
       });
-      if (!res.hits.length) {
-        return emptyResponse(`No ${args.type === "o" ? "opinions" : "dockets"} match "${args.query}"${args.court ? ` in ${args.court}` : ""}. Try type='${args.type === "o" ? "d" : "o"}', broader terms, or drop the court filter.`);
+      const kind = resultKinds[args.type as keyof typeof resultKinds];
+      const items = res.hits.slice(0, args.limit).map(hit => hitToRecord(hit, args.type));
+      const hasMore = Boolean(res.nextCursor || res.nextPage) || (res.totalScope === "matches" && res.total > res.hits.length);
+      const meta = {
+        unit: kind, type: args.type, sourceStatus: "ok", totalScope: res.totalScope,
+        period: { field: "filing date", start: args.filed_after, end: args.filed_before,
+          scope: args.filed_after || args.filed_before ? "requested date bounds" : "all available filing dates" },
+        returned: items.length, omittedFromPage: res.hits.length - items.length, hasMorePages: hasMore,
+      };
+      if (!items.length) {
+        if (res.total > 0 || hasMore) throw new Error("CourtListener: advertised search hits without a first page");
+        return emptyResponse(`No ${kind} match "${args.query}"${args.court ? ` in ${args.court}` : ""}. Try broader terms or drop the court filter.`, meta);
       }
-      const kind = args.type === "o" ? "opinion(s)" : args.type === "d" ? "docket(s)" : "document(s)";
-      return listResponse(
-        `${res.total.toLocaleString()} ${kind} match "${args.query}", showing ${Math.min(args.limit, res.hits.length)}`,
-        { items: res.hits.slice(0, args.limit).map(h => hitToRecord(h, args.type)), total: res.total },
-      );
+      const count = res.totalScope === "matches" ? `${res.total.toLocaleString()} ${kind} match` : `${res.total} ${kind} on the source page for`;
+      return listResponse(`${count} "${args.query}", showing ${items.length}`, { items, total: res.total, meta });
     },
   },
   {

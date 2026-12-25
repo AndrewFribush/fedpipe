@@ -9,7 +9,7 @@ export default {
   name: "college-scorecard",
   displayName: "College Scorecard",
   category: "Education",
-  description: "College costs, graduation rates, post-graduation earnings, student debt, admission rates for every U.S. college and university",
+  description: "College costs, graduation rates, median earnings six and ten years after entry, student debt, and admission rates for U.S. institutions in the College Scorecard",
   auth: { envVar: "DATA_GOV_API_KEY", signup: "https://api.data.gov/signup/" },
   workflow: "scorecard_search to find schools → scorecard_compare for side-by-side → scorecard_top for rankings",
   tips:

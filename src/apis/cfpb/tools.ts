@@ -6,6 +6,7 @@ import { z } from "zod";
 import type { Tool } from "fastmcp";
 import {
   searchComplaints,
+  complaintTotal,
   getComplaintAggregations,
   getComplaintTrends,
   getComplaintById,
@@ -19,8 +20,7 @@ import { tableResponse, listResponse, recordResponse, emptyResponse } from "../.
 
 /**
  * The CFPB `_meta` carries a ~100-entry `break_points` array (internal
- * pagination-scoring cursors) that's pure noise in a tool result. Keep the
- * useful counters (total_record_count, last_updated, staleness) and drop it.
+ * pagination cursors). Search exposes only the relevant next cursor.
  */
 function cleanMeta(meta: unknown): Record<string, unknown> | undefined {
   if (!meta || typeof meta !== "object") return undefined;
@@ -52,6 +52,15 @@ function digestEsAggs(aggs: Record<string, any> | undefined): Record<string, unk
   return out;
 }
 
+function complaintPeriod(args: { date_received_min?: string; date_received_max?: string }) {
+  return {
+    field: "date received",
+    start: args.date_received_min,
+    end: args.date_received_max,
+    scope: args.date_received_min || args.date_received_max ? "requested date bounds" : "all available complaint dates",
+  };
+}
+
 export const tools: Tool<any, any>[] = [
   {
     name: "cfpb_search_complaints",
@@ -59,7 +68,7 @@ export const tools: Tool<any, any>[] = [
       "Search the CFPB consumer complaint database (13M+ records).\n" +
       "Find complaints by company, product, state, issue, date, or keyword.\n" +
       "Returns individual complaints with company responses.\n" +
-      "Company names auto-retry with fuzzy search if exact match fails (e.g. 'Wells Fargo' will find 'WELLS FARGO & COMPANY').\n" +
+      "The company filter uses the official company name. For other spellings, try the company suggestions tool.\n" +
       "Products: 'Mortgage', 'Debt collection', 'Credit card or prepaid card', 'Checking or savings account', " +
       "'Student loan', 'Vehicle loan or lease', 'Credit reporting, credit repair services, or other personal consumer reports'.",
     annotations: { title: "CFPB: Search Complaints", readOnlyHint: true },
@@ -76,17 +85,42 @@ export const tools: Tool<any, any>[] = [
       timely: z.enum(["Yes", "No"]).optional().describe("Whether company responded timely"),
       zip_code: z.string().optional().describe("Filter by ZIP code"),
       tags: z.enum(["Older American", "Servicemember"]).optional().describe("Tag filter"),
-      size: z.number().int().max(100).optional().describe("Results per page (default 10, max 100)"),
+      size: z.number().int().min(0).max(100).optional().describe("Results per page (max 100)"),
+      frm: z.number().int().min(0).max(100_000).optional().describe("Result offset. Use meta.nextPage.frm with the original filters, sort, and size."),
+      page: z.number().int().min(1).optional().describe("Provider page number. Use meta.nextPage.page."),
+      search_after: z.string().optional().describe("Provider cursor. Pass meta.nextPage.search_after when supplied."),
       sort: z.enum(["created_date_desc", "created_date_asc", "relevance_desc", "relevance_asc"]).optional().describe("Sort order"),
     }),
     execute: async (args) => {
       const data = await searchComplaints({ ...args, no_aggs: true });
-      const total = typeof data.hits?.total === "object" ? data.hits.total.value : data.hits?.total ?? 0;
-      const complaints = data.hits?.hits?.map(h => h._source) ?? [];
-      if (!complaints.length) return emptyResponse("No complaints found matching the search criteria.");
+      const { value: total, exact } = complaintTotal(data);
+      const complaints = data.hits.hits.map(hit => hit._source);
+      const offset = args.frm ?? 0;
+      const page = args.page ?? 1;
+      const nextOffset = offset + complaints.length;
+      const nextPageNumber = page + 1;
+      const point = data._meta?.break_points?.[String(nextPageNumber)];
+      const cursor = Array.isArray(point) && point.length === 2 && point.every(
+        part => (typeof part === "string" && part.length > 0) || (typeof part === "number" && Number.isFinite(part)))
+        ? point.join("_") : undefined;
+      const moreIndicated = total > nextOffset || Boolean(cursor);
+      const hasMore = moreIndicated || (exact ? false : undefined);
+      if (args.size === 0) return recordResponse(
+        `CFPB complaint count: ${exact ? "" : "at least "}${total.toLocaleString()} matches`,
+        { total }, { unit: "complaints", period: complaintPeriod(args), totalRelation: exact ? "exact" : "lower bound", sourceStatus: "ok" },
+      );
+      if (!complaints.length && hasMore) throw new Error("CFPB: search advertised results beyond an empty page");
+      const nextPage = hasMore && nextOffset <= 100_000
+        ? { frm: nextOffset, page: nextPageNumber, search_after: cursor } : undefined;
+      const meta = {
+        ...cleanMeta(data._meta), unit: "complaints", sourceStatus: "ok", period: complaintPeriod(args), returned: complaints.length,
+        totalRelation: exact ? "exact" : "lower bound", hasMore, nextPage,
+        continuationUnavailable: hasMore && !nextPage ? "Provider offset limit reached. Narrow the search with date filters." : undefined,
+      };
+      if (!complaints.length) return emptyResponse("No complaints on this page matching the search criteria.", meta);
       return listResponse(
-        `CFPB complaints: ${total.toLocaleString()} total matches, showing ${Math.min(complaints.length, 50)}`,
-        { items: complaints, total, meta: cleanMeta(data._meta) },
+        `CFPB complaints: ${exact ? "" : "at least "}${total.toLocaleString()} total matches, showing ${complaints.length}`,
+        { items: complaints, total, meta },
       );
     },
   },
@@ -109,16 +143,28 @@ export const tools: Tool<any, any>[] = [
     }),
     execute: async (args) => {
       const data = await getComplaintAggregations(args);
-      const total = typeof data.hits?.total === "object" ? data.hits.total.value : data.hits?.total ?? 0;
-      // Extract aggregation buckets — the key varies by field
-      const aggs = (data as any).aggregations ?? (data as any).aggs ?? {};
-      const agg = aggs[args.field];
-      // Aggregations are nested one level (agg.<field>.buckets) or flat (agg.buckets)
-      const buckets: Record<string, unknown>[] = agg?.[args.field]?.buckets ?? agg?.buckets ?? [];
-      if (!buckets.length) return emptyResponse(`No aggregation results for '${args.field}'.`);
+      const { value: total, exact } = complaintTotal(data);
+      const aggs = (data as any).aggregations ?? (data as any).aggs;
+      const outer = aggs?.[args.field];
+      const facet = Array.isArray(outer?.[args.field]?.buckets) ? outer[args.field] : outer;
+      const buckets: Record<string, unknown>[] | undefined = Array.isArray(facet?.buckets) ? facet.buckets : undefined;
+      if (!buckets && total > 0) throw new Error(`CFPB: missing '${args.field}' aggregation buckets`);
+      const omitted = facet?.sum_other_doc_count ?? outer?.sum_other_doc_count;
+      const errorBound = facet?.doc_count_error_upper_bound ?? outer?.doc_count_error_upper_bound;
+      const bucketError = buckets?.some(bucket => typeof bucket.doc_count_error_upper_bound === "number" && bucket.doc_count_error_upper_bound !== 0);
+      const incomplete = (Number.isSafeInteger(omitted) && omitted > 0) ||
+        (Number.isSafeInteger(errorBound) && errorBound !== 0) || bucketError;
+      const complete = incomplete ? false : omitted === 0 && errorBound === 0 ? true : undefined;
+      const meta = {
+        ...cleanMeta(data._meta), unit: "complaints per group", sourceStatus: "ok", period: complaintPeriod(args),
+        totalComplaints: total, totalRelation: exact ? "exact" : "lower bound",
+        facet: { complete, sum_other_doc_count: omitted, doc_count_error_upper_bound: errorBound },
+      };
+      const coverage = complete === false ? " (incomplete upstream facet)" : complete === undefined ? " (facet completeness unknown)" : "";
+      const groups = buckets ?? [];
       return tableResponse(
-        `CFPB aggregation by '${args.field}': ${total.toLocaleString()} total complaints, ${buckets.length} groups`,
-        { rows: buckets, total, meta: cleanMeta(data._meta) },
+        `CFPB aggregation by '${args.field}': ${exact ? "" : "at least "}${total.toLocaleString()} total complaints, ${groups.length} groups${coverage}`,
+        { rows: groups, total: total >= groups.length ? total : undefined, meta },
       );
     },
   },

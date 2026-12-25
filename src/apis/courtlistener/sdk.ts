@@ -49,6 +49,9 @@ export interface CaseHit {
 export interface CaseSearchResult {
   total: number;
   hits: CaseHit[];
+  totalScope: "matches" | "page";
+  nextCursor: string | null;
+  nextPage: number | null;
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────
@@ -85,6 +88,8 @@ export async function searchCases(params: {
   court?: string;
   filedAfter?: string;  // YYYY-MM-DD
   filedBefore?: string; // YYYY-MM-DD
+  cursor?: string;      // nextCursor from a previous result with the same filters
+  page?: number;        // nextPage when the source uses numbered pagination
   orderBy?: string;     // "score desc" (default), "dateFiled desc", "citeCount desc"
 }): Promise<CaseSearchResult> {
   const q: Record<string, string> = {
@@ -96,9 +101,39 @@ export async function searchCases(params: {
   if (params.filedAfter) q.filed_after = params.filedAfter;
   if (params.filedBefore) q.filed_before = params.filedBefore;
 
-  const res = await api.get<Record<string, unknown>>("/api/rest/v4/search/", q);
-  const results = Array.isArray(res.results) ? res.results : [];
-  return { total: Number(res.count ?? results.length), hits: results.map((r: Record<string, any>) => mapHit(r)) };
+  const path = "/api/rest/v4/search/";
+  if (params.cursor && params.page !== undefined) throw new Error("CourtListener: provide one pagination argument");
+  if (params.cursor) q.cursor = params.cursor;
+  if (params.page !== undefined) {
+    if (!Number.isSafeInteger(params.page) || params.page < 1) throw new Error("CourtListener: invalid page number");
+    q.page = String(params.page);
+  }
+
+  const res = await api.get<Record<string, unknown>>(path, q);
+  if (!Array.isArray(res.results) || res.results.some(hit => !hit || typeof hit !== "object" || Array.isArray(hit)) ||
+      (res.count != null && (typeof res.count !== "number" || !Number.isSafeInteger(res.count) || res.count < res.results.length))) {
+    throw new Error("CourtListener: unexpected search response shape");
+  }
+  let nextCursor: string | null = null;
+  let nextPage: number | null = null;
+  if (res.next != null) {
+    if (typeof res.next !== "string") throw new Error("CourtListener: invalid search continuation");
+    const base = "https://www.courtlistener.com";
+    let next: URL;
+    try { next = new URL(res.next, base + path); } catch { throw new Error("CourtListener: invalid search continuation"); }
+    if (next.origin !== base || next.pathname !== path || next.username || next.password) {
+      throw new Error("CourtListener: invalid search continuation destination");
+    }
+    nextCursor = next.searchParams.get("cursor");
+    const page = next.searchParams.get("page");
+    if (!nextCursor && page && /^[1-9]\d*$/.test(page) && Number.isSafeInteger(Number(page))) nextPage = Number(page);
+    if (!nextCursor && nextPage === null) throw new Error("CourtListener: unsupported search continuation");
+  }
+  return {
+    total: typeof res.count === "number" ? res.count : res.results.length,
+    totalScope: typeof res.count === "number" ? "matches" : "page",
+    hits: res.results.map(mapHit), nextCursor, nextPage,
+  };
 }
 
 /** Full opinion record; `plain_text` can run to hundreds of KB. Requires token. */

@@ -8,32 +8,52 @@ import { getAirQuality, getDailyAirQuality, getAirMonitors, AQS_PARAMS, AQS_SERV
 import { tableResponse, emptyResponse } from "../../shared/response.js";
 import { describeEnum, describeKeys } from "../../shared/enum-utils.js";
 
+function aqsCoverage(data: Record<string, unknown>[], service: string, bdate: string, edate: string) {
+  const yearly = service === "annualData" || service === "quarterlyData";
+  const measurementUnits = [...new Set(data.map(row => row.units_of_measure)
+    .filter(unit => typeof unit === "string" && unit.length > 0))];
+  return {
+    service,
+    sourceStatus: "ok",
+    unit: service === "monitors" ? "monitor records" : "measurement records",
+    requestedPeriod: { start: bdate, end: edate },
+    effectivePeriod: yearly
+      ? { start: `${bdate.slice(0, 4)}0101`, end: `${edate.slice(0, 4)}1231`, basis: "calendar year" }
+      : { start: bdate, end: edate, basis: "requested dates" },
+    measurementUnits,
+    returned: data.length,
+  };
+}
+
 export const tools: Tool<any, any>[] = [
   {
     name: "epa_air_quality",
     description:
       "Get air quality data from EPA's Air Quality System (AQS).\n" +
-      "Returns annual summary data by state (county-level monitor readings for criteria pollutants).\n" +
+      "Returns annual, quarterly, daily, or sample data from monitoring sites.\n" +
       `Parameters: ${describeEnum(AQS_PARAMS as Record<string, string>)}.\n` +
       `Services: ${describeEnum(AQS_SERVICES as Record<string, string>)}.\n` +
       "States use 2-digit FIPS codes: '01'=AL, '06'=CA, '37'=NC, '48'=TX. " +
-      "bdate/edate must be in same year (YYYYMMDD format).\n" +
+      "Dates use YYYYMMDD. Annual and quarterly services use only the year. Use dailyData or sampleData for a subannual window.\n" +
       "Requires AQS_API_KEY and AQS_EMAIL. Signup: https://aqs.epa.gov/data/api/signup",
     annotations: { title: "EPA: Air Quality (AQS)", readOnlyHint: true },
     parameters: z.object({
       state: z.string().describe("2-digit state FIPS code with leading zero: '06' (CA), '48' (TX), '37' (NC)"),
       param: z.string().describe(`AQS parameter code: ${describeEnum(AQS_PARAMS as Record<string, string>)}. Up to 5 comma-separated.`),
-      bdate: z.string().describe("Begin date YYYYMMDD: '20240101'"),
-      edate: z.string().describe("End date YYYYMMDD (must be same year as bdate): '20241231'"),
+      bdate: z.string().describe("Begin date YYYYMMDD. Annual and quarterly services use the year only."),
+      edate: z.string().describe("End date YYYYMMDD. For daily and sample data, use the same year as bdate."),
       county: z.string().optional().describe("3-digit county FIPS code within the state: '183' (Wake Co, NC), '037' (Los Angeles)"),
       service: z.string().optional().describe(`Data service: ${describeKeys(AQS_SERVICES)}. Default: annualData`),
     }),
     execute: async ({ state, param, bdate, edate, county, service }) => {
-      const data = await getAirQuality({ state, param, bdate, edate, county, service });
-      if (!data.length) return emptyResponse(`No AQS data found for state ${state}, param ${param}.`);
+      const selectedService = service ?? "annualData";
+      const data = await getAirQuality({ state, param, bdate, edate, county, service: selectedService });
+      const meta = aqsCoverage(data, selectedService, bdate, edate);
+      const { start, end, basis } = meta.effectivePeriod;
+      const advice = basis === "calendar year" ? " Whole calendar years are covered. Use dailyData or sampleData for a subannual window." : "";
       return tableResponse(
-        `EPA AQS: ${data.length} records (${service ?? "annualData"}, param ${param}, state ${state})`,
-        { rows: data },
+        `EPA AQS: ${data.length} records (${selectedService}, param ${param}, state ${state}, ${start} to ${end}).${advice}`,
+        { rows: data, meta },
       );
     },
   },
@@ -56,10 +76,10 @@ export const tools: Tool<any, any>[] = [
     }),
     execute: async ({ state, param, bdate, edate, county }) => {
       const data = await getDailyAirQuality({ state, param, bdate, edate, county });
-      if (!data.length) return emptyResponse(`No daily AQS data found for state ${state}, param ${param}.`);
+      if (!data.length) return emptyResponse(`No daily AQS data found for state ${state}, param ${param}.`, aqsCoverage(data, "dailyData", bdate, edate));
       return tableResponse(
         `EPA AQS daily: ${data.length} records (param ${param}, state ${state}, ${bdate}-${edate})`,
-        { rows: data },
+        { rows: data, meta: aqsCoverage(data, "dailyData", bdate, edate) },
       );
     },
   },
@@ -81,10 +101,10 @@ export const tools: Tool<any, any>[] = [
     }),
     execute: async ({ state, param, bdate, edate, county }) => {
       const data = await getAirMonitors({ state, param, bdate, edate, county });
-      if (!data.length) return emptyResponse(`No monitors found for state ${state}, param ${param}.`);
+      if (!data.length) return emptyResponse(`No monitors found for state ${state}, param ${param}.`, aqsCoverage(data, "monitors", bdate, edate));
       return tableResponse(
         `EPA AQS monitors: ${data.length} monitors (param ${param}, state ${state})`,
-        { rows: data },
+        { rows: data, meta: aqsCoverage(data, "monitors", bdate, edate) },
       );
     },
   },

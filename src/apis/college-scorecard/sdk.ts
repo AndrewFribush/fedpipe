@@ -117,6 +117,13 @@ const SCHOOL_ALIASES: Record<string, string> = {
   BYU: "Brigham Young University",
 };
 
+/** Expand an unambiguous Scorecard institution abbreviation. */
+export function scorecardSchoolName(name: string): string {
+  const trimmed = name.trim();
+  const key = trimmed.toUpperCase();
+  return Object.hasOwn(SCHOOL_ALIASES, key) ? SCHOOL_ALIASES[key] : trimmed;
+}
+
 /** Search for schools by name, state, or other criteria. */
 export async function searchSchools(opts: {
   name?: string;
@@ -133,7 +140,7 @@ export async function searchSchools(opts: {
     per_page: opts.perPage || 20,
     page: opts.page || 0,
   };
-  if (opts.name) params["school.name"] = SCHOOL_ALIASES[opts.name.trim().toUpperCase()] ?? opts.name;
+  if (opts.name) params["school.name"] = scorecardSchoolName(opts.name);
   if (opts.state) params["school.state"] = opts.state;
   if (opts.ownership !== undefined) params["school.ownership"] = opts.ownership;
   if (opts.degreePredominant !== undefined) params["school.degrees_awarded.predominant"] = opts.degreePredominant;
@@ -159,22 +166,24 @@ export async function querySchools(params: Record<string, string | number | unde
 
 /** Get the most expensive schools. */
 export async function getMostExpensive(opts?: {
-  ownership?: number; perPage?: number;
+  state?: string; ownership?: number; perPage?: number;
 }): Promise<ScorecardResponse> {
   return searchSchools({
     degreePredominant: 3, // bachelor's
+    state: opts?.state,
     ownership: opts?.ownership,
     perPage: opts?.perPage || 20,
     sort: "latest.cost.tuition.out_of_state:desc",
   });
 }
 
-/** Get schools with the highest earnings after graduation. */
+/** Get schools with the highest median earnings ten years after entry. */
 export async function getHighestEarners(opts?: {
-  ownership?: number; perPage?: number;
+  state?: string; ownership?: number; perPage?: number;
 }): Promise<ScorecardResponse> {
   return searchSchools({
     degreePredominant: 3,
+    state: opts?.state,
     ownership: opts?.ownership,
     perPage: opts?.perPage || 20,
     sort: "latest.earnings.10_yrs_after_entry.median:desc",
@@ -183,11 +192,12 @@ export async function getHighestEarners(opts?: {
 
 /** Get schools with the highest completion (graduation) rates. */
 export async function getHighestGraduationRates(opts?: {
-  state?: string; perPage?: number;
+  state?: string; ownership?: number; perPage?: number;
 }): Promise<ScorecardResponse> {
   return searchSchools({
     degreePredominant: 3,
     state: opts?.state,
+    ownership: opts?.ownership,
     perPage: opts?.perPage || 20,
     sort: "latest.completion.rate_suppressed.overall:desc",
   });

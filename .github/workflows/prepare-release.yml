@@ -17,13 +17,14 @@ permissions:
 
 jobs:
   prepare:
+    if: github.ref_type == 'branch'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
@@ -32,26 +33,32 @@ jobs:
 
       - name: Determine version
         id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            echo "version=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
-          else
-            BASE=$(date -u +'%Y.%-m.%-d')
-            EXISTING=$(npm view fedpipe versions --json 2>/dev/null || echo "[]")
-            if echo "$EXISTING" | grep -q "\"$BASE\""; then
-              SUFFIX=2
-              while echo "$EXISTING" | grep -q "\"$BASE-$SUFFIX\""; do
-                SUFFIX=$((SUFFIX + 1))
-              done
-              echo "version=$BASE-$SUFFIX" >> $GITHUB_OUTPUT
-            else
-              echo "version=$BASE" >> $GITHUB_OUTPUT
-            fi
-          fi
-          echo "Publishing version: $(grep version $GITHUB_OUTPUT | cut -d= -f2)"
+          PUBLISHED_VERSIONS="$(npm view fedpipe versions --json)"
+          export PUBLISHED_VERSIONS
+          export BASE_VERSION="$(date -u +'%Y.%-m.%-d')"
+          node --input-type=module <<'JS' >> "$GITHUB_OUTPUT"
+          import { execFileSync } from "node:child_process";
+          const published = new Set([JSON.parse(process.env.PUBLISHED_VERSIONS)].flat());
+          const tags = new Set(execFileSync("git", ["tag", "--list"], { encoding: "utf8" }).trim().split("\n"));
+          const exists = version => published.has(version) || tags.has("v" + version);
+          const requested = process.env.REQUESTED_VERSION;
+          const base = process.env.BASE_VERSION;
+          let version = requested || base;
+          if (!/^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(version)) {
+            throw new Error("Expected a release version with three numeric components and an optional prerelease");
+          }
+          if (requested && exists(version)) throw new Error("The requested version already exists");
+          for (let suffix = 2; !requested && exists(version); suffix++) version = base + "-" + suffix;
+          console.log("version=" + version);
+          JS
 
       - name: Set version
-        run: npm version ${{ steps.version.outputs.version }} --no-git-tag-version --allow-same-version
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: npm version "$RELEASE_VERSION" --no-git-tag-version --allow-same-version
 
       - name: Build
         run: npm run build
@@ -60,16 +67,21 @@ jobs:
         run: npm test
 
       - name: Commit version bump & tag
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          tag="v$RELEASE_VERSION"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            echo "Release tag already exists"
+            exit 1
+          fi
           git add package.json package-lock.json
-          git diff --cached --quiet || git commit -m "release: v${{ steps.version.outputs.version }}"
-          git tag -f "v${{ steps.version.outputs.version }}"
-          git push origin HEAD --tags --force
+          git diff --cached --quiet || git -c user.name="$GITHUB_ACTOR" -c user.email="${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com" commit -m "release: $tag"
+          git tag "$tag"
+          git push --atomic origin "HEAD:refs/heads/$GITHUB_REF_NAME" "refs/tags/$tag"
 
       - name: Create draft release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: v${{ steps.version.outputs.version }}
           name: v${{ steps.version.outputs.version }}

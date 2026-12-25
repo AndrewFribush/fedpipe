@@ -77,31 +77,57 @@ export const tools: Tool<any, any>[] = [
     description:
       "Search for public comments on federal regulations.\n" +
       "Filter by keyword, agency, docket, or date. Shows what the public said about proposed rules.\n\n" +
-      "Sort: 'postedDate' (asc) or '-postedDate' (desc, newest first).",
+      "Sort by posted date or use 'lastModifiedDate,documentId' to continue past the 20-page, 5,000-comment search window. " +
+      "Set lastModifiedDateGe to the last timestamp converted to Eastern time, restart at page 1 and deduplicate by commentId. Keep the original filters.",
     annotations: { title: "Regulations.gov: Search Comments", readOnlyHint: true },
     parameters: z.object({
       searchTerm: z.string().optional().describe("Keyword search in comments"),
       agencyId: z.string().optional().describe("Agency abbreviation: 'EPA', 'FDA', 'DOL'"),
       docketId: z.string().optional().describe("Docket ID to get comments for a specific rulemaking"),
+      commentOnId: z.string().optional().describe("Parent document object ID"),
+      lastModifiedDateGe: z.string().optional().describe("Modified at or after this Eastern time (YYYY-MM-DD HH:mm:ss), inclusive"),
+      lastModifiedDateLe: z.string().optional().describe("Modified at or before this Eastern time (YYYY-MM-DD HH:mm:ss), inclusive"),
       postedDateGe: z.string().optional().describe("Comments posted on or after date: '2024-01-01'"),
       postedDateLe: z.string().optional().describe("Comments posted on or before date: '2024-12-31'"),
-      sort: z.enum(["-postedDate", "postedDate"]).optional().describe("Sort order (default: newest first)"),
-      pageSize: z.number().int().max(250).optional().describe("Results per page (max 250, default 25)"),
-      pageNumber: z.number().int().optional().describe("Page number (1-based)"),
+      sort: z.enum(["-postedDate", "postedDate", "lastModifiedDate,documentId"]).optional().describe("Sort order"),
+      pageSize: z.number().int().min(1).max(250).optional().describe("Results per page (provider range 5 to 250)"),
+      pageNumber: z.number().int().min(1).max(20).optional().describe("Page number (1 through 20)"),
     }),
     execute: async (args) => {
       const data = await searchComments(args);
-      if (!data.data?.length) return emptyResponse(`No comments found${args.searchTerm ? ` for '${args.searchTerm}'` : ""}.`);
+      const total = data.meta?.totalElements;
+      const page = data.meta?.pageNumber ?? args.pageNumber;
+      const size = data.meta?.pageSize;
+      const windowLimited = page !== 20 ? false : data.meta?.hasNextPage === true ? true
+        : typeof total === "number" && typeof size === "number" ? total > page * size : undefined;
+      const meta = {
+        unit: "public comments",
+        sourceStatus: "ok",
+        period: { basis: "posted date and last-modified filters when supplied", postedFrom: args.postedDateGe, postedThrough: args.postedDateLe,
+          modifiedFromEastern: args.lastModifiedDateGe, modifiedThroughEastern: args.lastModifiedDateLe },
+        returned: data.data.length, totalScope: total === undefined ? "page" : "matches",
+        pageNumber: page, pageSize: size, hasNextPage: data.meta?.hasNextPage,
+        windowLimit: 5000, windowLimited,
+      };
+      if (!data.data.length) {
+        if (total && (!page || page === 1)) throw new Error("Regulations.gov: advertised public comments without a first page");
+        return emptyResponse("No public comments on this page.", meta);
+      }
+      const recovery = windowLimited
+        ? " Reached the page window (at most 5,000 comments). Use lastModifiedDate,documentId and an inclusive Eastern-time lastModifiedDateGe; restart at page 1 and deduplicate by commentId."
+        : "";
       return listResponse(
-        `Found ${data.meta?.totalElements ?? data.data.length} public comments${args.agencyId ? ` for ${args.agencyId}` : ""}${args.docketId ? ` on docket ${args.docketId}` : ""}, showing ${data.data.length}`,
+        `Public comments: ${total === undefined ? "" : `${total} total matches, `}showing ${data.data.length} on this page.${recovery}`,
         {
-          total: data.meta?.totalElements,
+          total,
+          meta,
           items: data.data.map(c => ({
             commentId: c.id,
             title: c.attributes.title,
             agency: c.attributes.agencyId,
             docket: c.attributes.docketId,
             posted: c.attributes.postedDate,
+            lastModifiedDate: c.attributes.lastModifiedDate,
             comment: c.attributes.comment,
           })),
         },

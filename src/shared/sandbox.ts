@@ -6,6 +6,7 @@ export interface SandboxResult {
   beforeBytes: number;
   afterBytes: number;
   reductionPct: number;
+  truncated?: boolean;
   error?: string;
 }
 
@@ -15,7 +16,7 @@ const TIMEOUT_MS = 3000;
 const MAX_WORKERS = 2;
 let activeWorkers = 0;
 
-export async function executeInSandbox(data: string, script: string): Promise<SandboxResult> {
+export async function executeInSandbox(data: string, script: string, maxOutputBytes?: number): Promise<SandboxResult> {
   const beforeBytes = Buffer.byteLength(data);
   const failure = (error: string): SandboxResult => ({ stdout: "", beforeBytes, afterBytes: 0, reductionPct: 0, error });
   if (beforeBytes > MAX_DATA_BYTES) return failure("DATA too large: maximum is 10 MiB.");
@@ -28,7 +29,7 @@ export async function executeInSandbox(data: string, script: string): Promise<Sa
   try {
     return await new Promise<SandboxResult>(resolve => {
       const worker = new Worker(new URL(workerPath, import.meta.url), {
-        workerData: { data, script, timeout: TIMEOUT_MS },
+        workerData: { data, script, timeout: TIMEOUT_MS, maxOutputBytes },
         env: {},
         execArgv: [],
         resourceLimits: { maxOldGenerationSizeMb: 64 },
@@ -36,7 +37,7 @@ export async function executeInSandbox(data: string, script: string): Promise<Sa
       const timer = setTimeout(() => {
         void worker.terminate().then(() => resolve(failure("Script exceeded the execution time limit.")));
       }, TIMEOUT_MS);
-      worker.once("message", (result: { stdout?: string; error?: string }) => {
+      worker.once("message", (result: { stdout?: string; error?: string; truncated?: boolean }) => {
         clearTimeout(timer);
         if (result.error) {
           resolve(failure(result.error));
@@ -44,7 +45,8 @@ export async function executeInSandbox(data: string, script: string): Promise<Sa
         }
         const stdout = result.stdout ?? "";
         const afterBytes = Buffer.byteLength(stdout);
-        resolve({ stdout, beforeBytes, afterBytes, reductionPct: beforeBytes ? Math.max(0, (1 - afterBytes / beforeBytes) * 100) : 0 });
+        resolve({ stdout, beforeBytes, afterBytes, truncated: result.truncated,
+          reductionPct: beforeBytes ? Math.max(0, (1 - afterBytes / beforeBytes) * 100) : 0 });
       });
       worker.once("error", () => {
         clearTimeout(timer);
