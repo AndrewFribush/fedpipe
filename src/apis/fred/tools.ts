@@ -72,7 +72,8 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FRED: Series Data", readOnlyHint: true },
     parameters: z.object({
       series_id: z.string().describe("Series ID"),
-      limit: z.number().int().max(100000).default(1000).describe("Max obs (default 1000)"),
+      limit: z.number().int().positive().max(100000).default(1000).describe("Requested page size (default 1000, tool returns up to 10,000)"),
+      offset: z.number().int().nonnegative().optional().describe("Zero-based observation offset for pagination"),
       sort_order: z.enum(["asc", "desc"]).optional().describe("default: desc"),
       frequency: z.enum(["d", "w", "bw", "m", "q", "sa", "a", "wef", "weth", "wew", "wetu", "wem", "wesu", "wesa", "bwew", "bwem"]).optional().describe("Aggregate to: d, w, bw, m, q, sa (semiannual), a; wef/wem etc. = week ending Friday/Monday"),
       aggregation_method: z.enum(["avg", "sum", "eop"]).optional().describe("When aggregating to a lower frequency: avg (default), sum, eop (end of period)"),
@@ -84,28 +85,48 @@ export const tools: Tool<any, any>[] = [
       realtime_start: z.string().optional().describe("YYYY-MM-DD start of real-time period (revision history)"),
       realtime_end: z.string().optional().describe("YYYY-MM-DD end of real-time period"),
     }),
-    execute: async ({ series_id, limit, sort_order, frequency, aggregation_method, units, start_date, end_date, output_type, vintage_dates, realtime_start, realtime_end }) => {
+    execute: async ({ series_id, limit, offset, sort_order, frequency, aggregation_method, units, start_date, end_date, output_type, vintage_dates, realtime_start, realtime_end }) => {
+      const pageLimit = Math.min(limit, 10_000);
       const data = await getObservations(series_id, {
-        start: start_date, end: end_date, limit, sort: sort_order, frequency,
+        start: start_date, end: end_date, limit: pageLimit, offset, sort: sort_order, frequency,
         aggregationMethod: aggregation_method, units, outputType: output_type,
         vintageDates: vintage_dates, realtimeStart: realtime_start, realtimeEnd: realtime_end,
       });
-      if (!data.observations?.length) return emptyResponse(`No observations for "${series_id}".`);
-      const transform = units && units !== "lin" ? ` [units=${units}]` : "";
+      const pageOffset = data.offset ?? offset ?? 0;
+      const returnedCount = data.observations.length;
+      const nextOffset = returnedCount && pageOffset + returnedCount < data.count ? pageOffset + returnedCount : undefined;
+      const unitTransformation = data.units ?? units ?? "lin";
+      const unitLabel = unitTransformation === "lin" ? "original series units (levels)" : `FRED ${unitTransformation} transformation`;
       const agg = frequency ? ` [frequency=${frequency}${aggregation_method ? `/${aggregation_method}` : ""}]` : "";
       const vintage = vintage_dates ? ` [vintages: ${vintage_dates}]` : output_type && output_type !== 1 ? ` [output_type=${output_type}]` : "";
-      const summary = `${series_id.toUpperCase()}: ${data.count} observations, ${data.observation_start} to ${data.observation_end}${transform}${agg}${vintage}`;
+      const start = data.observation_start ?? start_date;
+      const end = data.observation_end ?? end_date;
+      const bounds = start || end ? `, ${start ?? "source start"} to ${end ?? "source end"}` : "";
+      const rangeStart = data.realtime_start ?? realtime_start;
+      const rangeEnd = data.realtime_end ?? realtime_end;
+      const realTime = rangeStart || rangeEnd ? ` [real time: ${rangeStart ?? "source start"} to ${rangeEnd ?? "source end"}]` : "";
+      const summary = `${series_id.toUpperCase()}: ${returnedCount} observations returned${data.count === undefined ? "" : ` of ${data.count}`} at offset ${pageOffset}${bounds} [${unitLabel}]${agg}${vintage}${realTime}`;
       const meta = {
-        seriesId: series_id.toUpperCase(), start: data.observation_start, end: data.observation_end,
-        units: units ?? "lin", frequency: frequency ?? null, aggregationMethod: aggregation_method ?? null,
-        vintageDates: vintage_dates ?? null, outputType: output_type ?? 1,
+        seriesId: series_id.toUpperCase(), start, end,
+        units: unitTransformation, unitLabel, frequency, aggregationMethod: aggregation_method,
+        vintageDates: vintage_dates, outputType: output_type ?? 1, realtimeStart: rangeStart, realtimeEnd: rangeEnd,
+        offset: pageOffset, limit: data.limit ?? pageLimit, returnedCount, total: data.count, nextOffset,
       };
-      // Vintage/output_type queries return one value column per vintage date (e.g. GDP_20200301), not a single "value"
-      const multiVintage = Boolean(vintage_dates || (output_type && output_type !== 1));
-      if (multiVintage) {
-        return tableResponse(summary, { rows: data.observations as unknown as Record<string, unknown>[], total: data.count, meta });
+
+      if (!returnedCount) return emptyResponse(summary, meta);
+      const hasMultipleRowsPerDate = new Set(data.observations.map(row => row.date)).size < returnedCount;
+      const multiplePeriods = new Set(data.observations.map(row => `${row.realtime_start}/${row.realtime_end}`)).size > 1;
+      const dateRange = Boolean((rangeStart || rangeEnd) && rangeStart !== rangeEnd);
+      const revisionTable = Boolean(vintage_dates || (output_type && output_type !== 1) || hasMultipleRowsPerDate || multiplePeriods || dateRange);
+      if (revisionTable) {
+        const rows = data.observations as unknown as Record<string, unknown>[];
+        const columns = [...new Set(rows.flatMap(Object.keys))];
+        return tableResponse(summary, { rows, columns, total: data.count, meta });
       }
-      return timeseriesResponse(summary, { rows: data.observations, dateKey: "date", valueKey: "value", total: data.count, meta });
+      return timeseriesResponse(summary, {
+        rows: data.observations, dateKey: "date", valueKey: "value", total: data.count,
+        meta: { ...meta, statsScope: "returned page" },
+      });
     },
   },
 
@@ -116,16 +137,20 @@ export const tools: Tool<any, any>[] = [
     parameters: z.object({
       release_id: z.number().int().positive().describe("e.g. 53 (GDP)"),
       limit: z.number().int().max(500000).optional().describe("Max obs"),
+      cursor: z.string().optional().describe("Continuation cursor returned in meta.nextCursor"),
     }),
     execute: async ({ release_id, limit, cursor }) => {
       const data = await getReleaseData(release_id, limit, cursor);
-      const series = data.series ?? [];
-      if (!series.length) return emptyResponse(`No series found for release ${release_id}.`);
+      if (!Array.isArray(data.series)) throw new Error("FRED release response is missing its series array");
+      const series = data.series;
+      const meta = { release: data.release, hasMore: data.has_more, nextCursor: data.next_cursor };
+      if (!series.length) return emptyResponse(`No series returned on this page for release ${release_id}.`, meta);
       return listResponse(
         `${data.release?.name ?? `Release ${release_id}`}: ${series.length} series, has_more: ${data.has_more}`,
         {
           items: series,
-          meta: { release: data.release, hasMore: data.has_more, nextCursor: data.next_cursor ?? null },
+          maxItems: series.length,
+          meta,
         },
       );
     },

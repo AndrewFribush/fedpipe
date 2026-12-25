@@ -25,23 +25,38 @@ import { keysEnum } from "../../shared/enum-utils.js";
 
 // ─── Shared helpers ──────────────────────────────────────────────────
 
-/** Truncate long text array fields for tool output. */
-function truncArr(arr?: string[], maxLen = 500): string | undefined {
+const LABEL_EXCERPT_LENGTH = 500;
+const SEARCH_WINDOW = 25_000;
+
+/** Return up to maxLen characters of source text, plus an ellipsis when shortened. */
+function truncArr(arr?: string[], maxLen = LABEL_EXCERPT_LENGTH): string | undefined {
   if (!arr?.length) return undefined;
-  const text = arr.join(" ").substring(0, maxLen);
-  return text.length === maxLen ? text + "…" : text;
+  const text = arr.join(" ");
+  return text.length > maxLen ? text.slice(0, maxLen) + "…" : text;
 }
 
-/** Extract total from OpenFDA meta. */
-function total(data: any): number {
-  return data.meta?.results?.total ?? 0;
+function searchPage(data: {
+  results: unknown[];
+  meta?: { results?: { total?: number; skip?: number; limit?: number } };
+}, search: string | undefined, limit: number, skip: number | undefined) {
+  const total = data.meta?.results?.total;
+  const pageStart = data.meta?.results?.skip ?? skip ?? 0;
+  const returnedCount = data.results.length;
+  const end = pageStart + returnedCount;
+  const hasMore = total === undefined ? returnedCount === limit : end < total;
+  return {
+    search, total, skip: pageStart, limit: data.meta?.results?.limit ?? limit, returnedCount, hasMore,
+    nextSkip: hasMore && returnedCount && end < SEARCH_WINDOW ? end : undefined,
+    beyondSearchWindow: hasMore && end >= SEARCH_WINDOW,
+    period: "source coverage subject to the search filters",
+  };
 }
 
 /** Standard search + limit params used by nearly every tool. */
 const searchParams = z.object({
   search: z.string().optional().describe("OpenFDA search query. Examples: 'field:value', 'field:\"Exact Phrase\"', 'field:[20200101+TO+20231231]', '_exists_:field'. Combine with '+AND+', '+OR+', '+NOT+'."),
-  limit: z.number().int().max(100).default(10).describe("Max results (default 10, max 100)"),
-  skip: z.number().int().min(0).optional().describe("Records to skip, for pagination (openFDA caps skip+limit at 25,000)"),
+  limit: z.number().int().positive().max(100).default(10).describe("Max results (default 10, max 100)"),
+  skip: z.number().int().min(0).max(SEARCH_WINDOW - 1).optional().describe("Records to skip, for pagination (openFDA caps skip+limit at 25,000)"),
 });
 
 const endpointEnum = keysEnum(FDA_ENDPOINTS);
@@ -66,13 +81,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Drug Adverse Events", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchDrugEvents({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No drug event reports found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchDrugEvents({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA drug adverse events: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA drug adverse events: ${total(data).toLocaleString()} total reports, showing ${data.results.length}`,
+        `FDA drug adverse events: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`} reports`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             reportId: r.safetyreportid, serious: r.serious === "1", death: r.seriousnessdeath === "1",
             receiveDate: r.receivedate,
             drugs: r.patient?.drug?.map((d: any) => d.medicinalproduct || d.openfda?.brand_name?.[0]).filter(Boolean),
@@ -99,14 +117,14 @@ export const tools: Tool<any, any>[] = [
     parameters: z.object({
       count_field: z.string().describe("Field to count by. Use '.exact' suffix for full phrase counts. E.g. 'patient.reaction.reactionmeddrapt.exact'"),
       search: z.string().optional().describe("Optional search filter, e.g. 'patient.drug.openfda.brand_name:aspirin'"),
-      limit: z.number().int().max(1000).default(10).describe("Max count results (default 10)"),
+      limit: z.number().int().positive().max(1000).default(10).describe("Max count results (default 10)"),
     }),
     execute: async ({ count_field, search, limit }) => {
       const data = await countDrugEvents(count_field, { search, limit });
       if (!data.results?.length) return emptyResponse("No count data found.");
       return tableResponse(
         `FDA drug event counts by ${count_field}: ${data.results.length} categories`,
-        { rows: data.results.slice(0, 50), meta: { field: count_field } },
+        { rows: data.results, meta: { field: count_field, search, limit, unit: "categories" } },
       );
     },
   },
@@ -126,13 +144,17 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Drug Labels", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchDrugLabels({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No drug labels found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchDrugLabels({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      const meta = { ...page, excerptMaxCharacters: LABEL_EXCERPT_LENGTH };
+      if (!page.returnedCount) return emptyResponse(`FDA drug labels: no records returned at skip ${page.skip}.`, meta);
       return listResponse(
-        `FDA drug labels: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA drug labels: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 15).map((r: any) => ({
+          total: page.total,
+          meta,
+          items: data.results.map((r: any) => ({
             id: r.id, effectiveTime: r.effective_time,
             brandName: r.openfda?.brand_name, genericName: r.openfda?.generic_name,
             manufacturer: r.openfda?.manufacturer_name, route: r.openfda?.route,
@@ -141,6 +163,7 @@ export const tools: Tool<any, any>[] = [
             indicationsAndUsage: truncArr(r.indications_and_usage),
             boxedWarning: truncArr(r.boxed_warning),
             warnings: truncArr(r.warnings),
+            dosageAndAdministration: truncArr(r.dosage_and_administration),
             adverseReactions: truncArr(r.adverse_reactions),
             drugInteractions: truncArr(r.drug_interactions),
           })),
@@ -166,13 +189,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: NDC Directory", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchDrugNdc({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No NDC records found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchDrugNdc({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA NDC Directory: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA NDC Directory: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA NDC Directory: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             productNdc: r.product_ndc, brandName: r.brand_name, genericName: r.generic_name,
             dosageForm: r.dosage_form, route: r.route, deaSchedule: r.dea_schedule,
             marketingCategory: r.marketing_category, productType: r.product_type,
@@ -199,13 +225,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Drug Recalls", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchDrugRecalls({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No drug recalls found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchDrugRecalls({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA drug recalls: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA drug recalls: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA drug recalls: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             recallNumber: r.recall_number, classification: r.classification,
             firm: r.recalling_firm, date: r.recall_initiation_date,
             reason: r.reason_for_recall, product: r.product_description?.substring(0, 200),
@@ -222,7 +251,7 @@ export const tools: Tool<any, any>[] = [
     description:
       "Search FDA-approved drugs (Drugs@FDA database).\n" +
       "Find approved drugs by brand name, sponsor/manufacturer, or application number.\n" +
-      "Shows approval history, active ingredients, and marketing status.\n\n" +
+      "Shows the latest dated submission status, active ingredients, and marketing status.\n\n" +
       "Example searches:\n" +
       "- 'openfda.brand_name:\"Ozempic\"' — find Ozempic\n" +
       "- 'sponsor_name:\"Pfizer\"' — all Pfizer approvals\n" +
@@ -230,24 +259,33 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Approved Drugs", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchApprovedDrugs({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No approved drugs found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchApprovedDrugs({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA approved drugs: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA approved drugs: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA approved drugs: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
-            applicationNumber: r.application_number, sponsor: r.sponsor_name,
-            products: r.products?.map((p: any) => ({
-              brandName: p.brand_name, route: p.route, dosageForm: p.dosage_form,
-              activeIngredients: p.active_ingredients?.map((i: any) => `${i.name} ${i.strength}`).join(", "),
-              marketingStatus: p.marketing_status,
-            })),
-            latestSubmission: r.submissions?.[0] ? {
-              type: r.submissions[0].submission_type, status: r.submissions[0].submission_status,
-              date: r.submissions[0].submission_status_date,
-            } : undefined,
-          })),
+          total: page.total,
+          meta: page,
+          items: data.results.map(r => {
+            const latest = r.submissions?.reduce<NonNullable<typeof r.submissions>[number] | undefined>((selected, submission) => {
+              const date = submission.submission_status_date;
+              if (!date || !/^\d{8}$/.test(date)) return selected;
+              return !selected?.submission_status_date || date > selected.submission_status_date ? submission : selected;
+            }, undefined);
+            return {
+              applicationNumber: r.application_number, sponsor: r.sponsor_name,
+              products: r.products?.map((p: any) => ({
+                brandName: p.brand_name, route: p.route, dosageForm: p.dosage_form,
+                activeIngredients: p.active_ingredients?.map((i: any) => `${i.name} ${i.strength}`).join(", "),
+                marketingStatus: p.marketing_status,
+              })),
+              latestSubmission: latest ? {
+                type: latest.submission_type, status: latest.submission_status, date: latest.submission_status_date,
+              } : undefined,
+            };
+          }),
         },
       );
     },
@@ -268,13 +306,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Drug Shortages", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchDrugShortages({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No drug shortages found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchDrugShortages({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA drug shortages: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA drug shortages: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA drug shortages: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             genericName: r.generic_name, company: r.company_name, status: r.status,
             dosageForm: r.dosage_form, presentation: r.presentation,
             therapeuticCategory: r.therapeutic_category,
@@ -302,13 +343,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Device Events", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchDeviceEvents({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No device event reports found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchDeviceEvents({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA device events: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA device events: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA device events: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             eventType: r.event_type, date: r.date_received,
             deviceName: r.device?.[0]?.generic_name, manufacturer: r.device?.[0]?.manufacturer_d_name,
             description: (r.mdr_text?.[0]?.text || "").substring(0, 300),
@@ -333,13 +377,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: 510(k) Clearances", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchDevice510k({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No 510(k) records found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchDevice510k({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA 510(k) clearances: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA 510(k) clearances: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA 510(k) clearances: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             kNumber: r.k_number, deviceName: r.device_name, applicant: r.applicant,
             decisionDate: r.decision_date, decisionDescription: r.decision_description,
             clearanceType: r.clearance_type, productCode: r.product_code,
@@ -366,13 +413,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Device Classification", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchDeviceClassification({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No device classifications found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchDeviceClassification({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA device classifications: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA device classifications: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA device classifications: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             deviceName: r.device_name, deviceClass: r.device_class,
             productCode: r.product_code, regulationNumber: r.regulation_number,
             medicalSpecialty: r.medical_specialty_description,
@@ -399,13 +449,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Device Enforcement", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchDeviceEnforcement({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No device enforcement reports found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchDeviceEnforcement({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA device enforcement: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA device enforcement: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA device enforcement: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             recallNumber: r.recall_number, classification: r.classification,
             firm: r.recalling_firm, date: r.recall_initiation_date,
             reason: r.reason_for_recall, product: r.product_description?.substring(0, 200),
@@ -428,13 +481,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Device Recalls", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchDeviceRecalls({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No device recalls found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchDeviceRecalls({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA device recalls: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA device recalls: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA device recalls: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             eventNumber: r.res_event_number,
             product: r.product_description?.substring(0, 200),
             reason: r.reason_for_recall?.substring(0, 300),
@@ -461,13 +517,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Device PMA", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchDevicePma({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No PMA records found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchDevicePma({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA device PMA: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA device PMA: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA device PMA: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             pmaNumber: r.pma_number, supplementNumber: r.supplement_number,
             tradeName: r.trade_name, genericName: r.generic_name,
             applicant: r.applicant, decisionDate: r.decision_date, decisionCode: r.decision_code,
@@ -493,13 +552,17 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Device Registrations", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchDeviceRegistrations({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No device registrations found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchDeviceRegistrations({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      const meta = { ...page, productCodesMaxItems: 5 };
+      if (!page.returnedCount) return emptyResponse(`FDA device registrations: no records returned at skip ${page.skip}.`, meta);
       return listResponse(
-        `FDA device registrations: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA device registrations: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 15).map((r: any) => ({
+          total: page.total,
+          meta,
+          items: data.results.map((r: any) => ({
             registrationNumber: r.registration_number, feiNumber: r.fei_number,
             establishmentType: r.establishment_type,
             firmName: r.registration?.owner_operator?.firm_name,
@@ -527,13 +590,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Device UDI", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchDeviceUdi({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No UDI records found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchDeviceUdi({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA device UDI: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA device UDI: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA device UDI: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 15).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             brandName: r.brand_name, companyName: r.company_name,
             deviceDescription: r.device_description?.substring(0, 300),
             versionModel: r.version_or_model_number,
@@ -561,13 +627,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: COVID-19 Serology", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchCovidSerology({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No serology records found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchCovidSerology({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA COVID-19 serology: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA COVID-19 serology: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA COVID-19 serology: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             device: r.device, manufacturer: r.manufacturer,
             datePerformed: r.date_performed, sampleType: r.type, panel: r.panel,
             antibodyTruth: r.antibody_truth, antibodyAgree: r.antibody_agree,
@@ -596,13 +665,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Food Recalls", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchFoodRecalls({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No food recalls found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchFoodRecalls({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA food recalls: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA food recalls: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA food recalls: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             classification: r.classification, reason: r.reason_for_recall,
             firm: r.recalling_firm, state: r.state, status: r.status,
             productDescription: r.product_description?.substring(0, 200),
@@ -627,13 +699,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Food Adverse Events", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchFoodAdverseEvents({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No food adverse event reports found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchFoodAdverseEvents({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA food adverse events: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA food adverse events: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA food adverse events: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             reportNumber: r.report_number, date: r.date_created,
             outcomes: r.outcomes, reactions: r.reactions,
             products: r.products?.map((p: any) => `${p.name_brand ?? "?"} (${p.industry_name ?? "?"})`.trim()),
@@ -663,13 +738,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Animal/Vet Events", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchAnimalEvents({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No animal event reports found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchAnimalEvents({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA animal/vet events: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA animal/vet events: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA animal/vet events: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 15).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             reportId: r.report_id, date: r.original_receive_date,
             reporter: r.primary_reporter, seriousAe: r.serious_ae,
             species: r.animal?.species, breed: r.animal?.breed?.breed_component,
@@ -700,13 +778,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Tobacco Problems", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchTobaccoProblems({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No tobacco problem reports found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchTobaccoProblems({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA tobacco problem reports: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA tobacco problem reports: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA tobacco problem reports: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             reportId: r.report_id, dateSubmitted: r.date_submitted,
             tobaccoProducts: r.tobacco_products,
             healthProblems: r.reported_health_problems,
@@ -733,13 +814,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Historical Documents", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchHistoricalDocs({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No historical documents found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchHistoricalDocs({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA historical documents: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA historical documents: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA historical documents: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 10).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             year: r.year, docType: r.doc_type, pages: r.num_of_pages,
             text: r.text?.substring(0, 1000) + (r.text?.length > 1000 ? "…" : ""),
           })),
@@ -760,13 +844,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: NSDE", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchNsde({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No NSDE records found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchNsde({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA NSDE: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA NSDE: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA NSDE: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             proprietaryName: r.proprietary_name, packageNdc: r.package_ndc,
             productType: r.product_type, dosageForm: r.dosage_form,
             marketingCategory: r.marketing_category,
@@ -791,13 +878,17 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: Substance Data", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchSubstances({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No substance records found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchSubstances({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      const meta = { ...page, namesMaxItems: 5, codesMaxItems: 5 };
+      if (!page.returnedCount) return emptyResponse(`FDA substances: no records returned at skip ${page.skip}.`, meta);
       return listResponse(
-        `FDA substances: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA substances: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 10).map((r: any) => ({
+          total: page.total,
+          meta,
+          items: data.results.map((r: any) => ({
             unii: r.unii, substanceClass: r.substance_class, status: r.status,
             names: r.names?.slice(0, 5).map((n: any) => n.name),
             codes: r.codes?.slice(0, 5).map((c: any) => `${c.code_system}: ${c.code}`),
@@ -818,13 +909,16 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FDA: UNII", readOnlyHint: true },
     parameters: searchParams,
     execute: async ({ search, limit, skip }) => {
-      const data = await searchUnii({ search, limit, skip });
-      if (!data.results?.length) return emptyResponse("No UNII records found.");
+      const pageLimit = Math.min(limit, SEARCH_WINDOW - (skip ?? 0));
+      const data = await searchUnii({ search, limit: pageLimit, skip });
+      const page = searchPage(data, search, pageLimit, skip);
+      if (!page.returnedCount) return emptyResponse(`FDA UNII: no records returned at skip ${page.skip}.`, page);
       return listResponse(
-        `FDA UNII: ${total(data).toLocaleString()} total, showing ${data.results.length}`,
+        `FDA UNII: showing ${page.returnedCount}${page.total === undefined ? "" : ` of ${page.total.toLocaleString()}`}`,
         {
-          total: total(data),
-          items: data.results.slice(0, 20).map((r: any) => ({
+          total: page.total,
+          meta: page,
+          items: data.results.map((r: any) => ({
             unii: r.unii, substanceName: r.substance_name,
           })),
         },
@@ -858,14 +952,14 @@ export const tools: Tool<any, any>[] = [
       endpoint: z.enum(endpointEnum).describe("OpenFDA endpoint path (e.g. 'drug/ndc', 'device/510k', 'tobacco/problem')"),
       count_field: z.string().describe("Field to count. Use '.exact' for full phrases (e.g. 'pharm_class.exact')"),
       search: z.string().optional().describe("Optional search filter to narrow results before counting"),
-      limit: z.number().int().max(1000).optional().describe("Max count results (default: API default)"),
+      limit: z.number().int().positive().max(1000).optional().describe("Max count results (default: API default)"),
     }),
     execute: async ({ endpoint, count_field, search, limit }) => {
       const data = await countEndpoint(endpoint, count_field, { search, limit });
       if (!data.results?.length) return emptyResponse(`No count data for '${count_field}' on ${endpoint}.`);
       return tableResponse(
         `FDA count: ${endpoint} by ${count_field} — ${data.results.length} categories`,
-        { rows: data.results.slice(0, 100), meta: { endpoint, field: count_field } },
+        { rows: data.results, meta: { endpoint, field: count_field, search, limit, unit: "categories" } },
       );
     },
   },

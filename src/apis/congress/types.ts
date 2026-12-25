@@ -26,6 +26,7 @@ export interface CongressBillDetail {
   title?: string;
   congress?: number;
   introducedDate?: string;
+  cosponsors?: { count?: number };
   sponsors?: { firstName?: string; lastName?: string; party?: string; state?: string }[];
   latestAction?: { text?: string; actionDate?: string };
   laws?: { type?: string; number?: string }[];
@@ -243,10 +244,10 @@ export interface SenateVoteSummary {
     title: string;
   };
   count: {
-    yeas: number;
-    nays: number;
-    present: number;
-    absent: number;
+    yeas: number | null;
+    nays: number | null;
+    present: number | null;
+    absent: number | null;
   };
   tieBreaker?: { byWhom: string; vote: string };
 }

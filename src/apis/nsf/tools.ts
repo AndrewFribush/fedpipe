@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { Tool } from "fastmcp";
-import { searchAwards, getAward } from "./sdk.js";
+import { searchAwardsPage, getAward } from "./sdk.js";
 import type { NsfAward } from "./sdk.js";
 import { listResponse, recordResponse, emptyResponse } from "../../shared/response.js";
 
@@ -28,15 +28,29 @@ export const tools: Tool<any, any>[] = [
       awardee: z.string().optional().describe("Grantee institution name — e.g. 'Massachusetts Institute of Technology'"),
       pi_name: z.string().optional().describe("Principal investigator name"),
       state: z.string().optional().describe("2-letter awardee state"),
-      limit: z.number().int().max(25).default(20).describe("Max results (default 20, API cap 25)"),
+      offset: z.number().int().nonnegative().optional().describe("Zero-based award offset (default 0)"),
+      limit: z.number().int().positive().max(25).default(20).describe("Max results (default 20, API cap 25)"),
     }),
     execute: async (args) => {
       if (!args.keyword && !args.awardee && !args.pi_name && !args.state) {
         return emptyResponse("Provide at least one of: keyword, awardee, pi_name, or state.");
       }
-      const rows = await searchAwards({ keyword: args.keyword, awardee: args.awardee, piName: args.pi_name, state: args.state, perPage: args.limit });
-      if (!rows.length) return emptyResponse("No NSF awards match the criteria.");
-      return listResponse(`${rows.length} NSF award(s) match`, { items: rows.map(brief), total: rows.length });
+      const { awards, totalCount, offset = 0, rpp } = await searchAwardsPage({
+        keyword: args.keyword, awardee: args.awardee, piName: args.pi_name, state: args.state,
+        perPage: args.limit, offset: args.offset,
+      });
+      const returnedCount = awards.length;
+      const end = offset + returnedCount;
+      const hasMore = totalCount === undefined ? returnedCount === rpp : end < totalCount;
+      const meta = {
+        totalCount, offset, rpp, returnedCount, hasMore,
+        nextOffset: hasMore && returnedCount ? end : undefined,
+        period: "available NSF awards across all dates", fundingUnit: "USD",
+      };
+      const scope = totalCount === undefined ? "" : ` of ${totalCount} matching`;
+      const summary = `${returnedCount} NSF award(s) returned${scope} at offset ${offset}`;
+      if (!returnedCount) return emptyResponse(summary, meta);
+      return listResponse(summary, { items: awards.map(brief), total: totalCount, meta });
     },
   },
   {

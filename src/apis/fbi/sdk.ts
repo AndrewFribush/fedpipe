@@ -199,6 +199,15 @@ function mmYYYY(year: number, month = 1): string {
   return `${String(month).padStart(2, "0")}-${year}`;
 }
 
+/** Resolve the monthly query window used for FBI counts and rates. */
+export function fbiYearWindow(fromYear?: number, toYear?: number) {
+  const currentYear = new Date().getFullYear();
+  const startYear = fromYear ?? currentYear - 5;
+  const endYear = toYear ?? currentYear;
+  if (startYear > endYear) throw new Error("FBI start year must be on or before the end year.");
+  return { fromYear: startYear, toYear: endYear, from: mmYYYY(startYear), to: mmYYYY(endYear, 12) };
+}
+
 // ─── Public API ──────────────────────────────────────────────────────
 
 // ── 1. Agency Lookup ─────────────────────────────────────────────────
@@ -222,8 +231,7 @@ export async function getSummarizedCrime(opts: {
   fromYear?: number;
   toYear?: number;
 }): Promise<unknown> {
-  const from = mmYYYY(opts.fromYear ?? new Date().getFullYear() - 5);
-  const to = mmYYYY(opts.toYear ?? new Date().getFullYear(), 12);
+  const { from, to } = fbiYearWindow(opts.fromYear, opts.toYear);
 
   let path: string;
   if (opts.level === "national") {
@@ -446,8 +454,7 @@ export async function getNibrsData(opts: {
   fromYear?: number;
   toYear?: number;
 }): Promise<unknown> {
-  const from = mmYYYY(opts.fromYear ?? new Date().getFullYear() - 5);
-  const to = mmYYYY(opts.toYear ?? new Date().getFullYear(), 12);
+  const { from, to } = fbiYearWindow(opts.fromYear, opts.toYear);
   const type = opts.type ?? "counts";
 
   let path: string;

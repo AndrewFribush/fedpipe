@@ -22,6 +22,7 @@ import {
   NIBRS_OFFENSES,
   SUPPLEMENTAL_OFFENSES,
   HATE_CRIME_BIAS_CODES,
+  fbiYearWindow,
   LESDC_CHART_TYPES,
 } from "./sdk.js";
 import { tableResponse, recordResponse, emptyResponse } from "../../shared/response.js";
@@ -52,21 +53,33 @@ function digestSeries(node: unknown): unknown {
   return out;
 }
 
-/**
- * The CDE summarized-crime / arrest chart payload nests the offense series
- * ({offenses:{rates,actuals}}) alongside pure chart-rendering cruft — `tooltips`
- * (axis labels, coverage %) and `populations` (per-month denominators). Keep the
- * offenses and the tiny cde_properties (data dates); drop the rest so the
- * response is the actual crime numbers, not a chart spec.
- */
+const coverageField = /coverage|reporting|participation|population/i;
+const monthKey = /^\d{2}-\d{4}$/;
+
+/** Retain coverage fields and time-aligned context from CDE chart tooltips. */
+function coverageTooltips(node: unknown): Record<string, unknown> | undefined {
+  if (!node || typeof node !== "object" || Array.isArray(node)) return undefined;
+  const retained: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node)) {
+    if (coverageField.test(key) || monthKey.test(key)) retained[key] = value;
+    else {
+      const nested = coverageTooltips(value);
+      if (nested) retained[key] = nested;
+    }
+  }
+  return Object.keys(retained).length ? retained : undefined;
+}
+
 function digestCrimeChart(node: unknown): unknown {
   if (!node || typeof node !== "object" || Array.isArray(node)) return digestSeries(node);
   const src = node as Record<string, unknown>;
-  // Only prune the offense-chart shape; anything else keeps the full digest so
-  // we never accidentally drop a tool's actual data.
   if (!("offenses" in src)) return digestSeries(node);
   const kept: Record<string, unknown> = { offenses: digestSeries(src.offenses) };
-  if ("cde_properties" in src) kept.cde_properties = digestSeries(src.cde_properties);
+  for (const key of Object.keys(src)) {
+    if (key === "cde_properties" || coverageField.test(key)) kept[key] = digestSeries(src[key]);
+  }
+  const tooltips = coverageTooltips(src.tooltips);
+  if (tooltips) kept.tooltips = digestSeries(tooltips);
   return kept;
 }
 
@@ -118,7 +131,7 @@ export const tools: Tool<any, any>[] = [
       "Covers 10 offense categories: V (violent crime), P (property crime), " +
       "HOM (homicide), RPE (rape), ROB (robbery), ASS (aggravated assault), " +
       "BUR (burglary), LAR (larceny/theft), MVT (motor vehicle theft), ARS (arson). " +
-      "Returns year-by-year data with counts and rates.",
+      "Returns the available counts, rates, population denominators, and reporting coverage by period.",
     annotations: { title: "FBI: Summarized Crime (UCR)", readOnlyHint: true },
     parameters: z.object({
       offense: z.enum(summarizedEnum).describe(
@@ -131,13 +144,12 @@ export const tools: Tool<any, any>[] = [
     }),
     execute: async ({ offense, state, ori, from_year, to_year }) => {
       const level = ori ? "agency" : state ? "state" : "national";
-      const data = await getSummarizedCrime({
-        level, offense: offense.toUpperCase(), state, ori,
-        fromYear: from_year, toYear: to_year,
-      });
-      if (!data || (Array.isArray(data) && !data.length)) return emptyResponse(`No summarized crime data found for offense '${offense}' at ${level} level.`);
-      if (Array.isArray(data)) return tableResponse(`FBI summarized crime (${offense}) at ${level} level: ${data.length} records`, { rows: data as Record<string, unknown>[] });
-      return recordResponse(`FBI summarized crime (${offense}) at ${level} level`, digestCrimeChart(data) as Record<string, unknown>);
+      const window = fbiYearWindow(from_year, to_year);
+      const data = await getSummarizedCrime({ level, offense, state, ori, ...window });
+      const meta = { from: window.from, to: window.to, level, state, ori, offense, countUnit: "offenses" };
+      const scope = `FBI summarized crime (${offense}) at ${level} level, ${window.from} to ${window.to}`;
+      if (Array.isArray(data)) return tableResponse(`${scope}: ${data.length} records`, { rows: data as Record<string, unknown>[], meta });
+      return recordResponse(scope, digestCrimeChart(data) as Record<string, unknown>, meta);
     },
   },
 
@@ -205,7 +217,8 @@ export const tools: Tool<any, any>[] = [
       "Get hate crime data from the FBI at national, state, or agency level. " +
       "Returns incidents broken down by bias category (race, religion, sexual orientation, etc.), " +
       "offense type, victim type, offender demographics, and location type. " +
-      "Optionally filter by bias code (e.g., '12'=Anti-Black, '14'=Anti-Jewish, '22'=Anti-Islamic, '41'=Anti-Gay).",
+      "Optionally filter by bias code (e.g., " +
+      (["12", "21", "24", "41"] as const).map(code => `'${code}'=${HATE_CRIME_BIAS_CODES[code]}`).join(", ") + ").",
     annotations: { title: "FBI: Hate Crime Data", readOnlyHint: true },
     parameters: z.object({
       state: z.string().optional().describe("Two-letter state abbreviation for state-level data"),
@@ -318,22 +331,24 @@ export const tools: Tool<any, any>[] = [
       state: z.string().optional().describe("Two-letter state abbreviation for state-level data"),
       ori: z.string().optional().describe("Agency ORI code for agency-level data"),
       type: z.enum(["counts", "totals"]).optional().describe("Data type (default: counts)"),
-      from_year: z.number().int().optional().describe("Start year"),
-      to_year: z.number().int().optional().describe("End year"),
+      from_year: z.number().int().optional().describe("January of this year (default: five calendar years before the current year)"),
+      to_year: z.number().int().optional().describe("December of this year (default: current year)"),
     }),
     execute: async ({ offense, state, ori, type, from_year, to_year }) => {
       const level = ori ? "agency" : state ? "state" : "national";
-      const data = await getNibrsData({
-        level, offense, state, ori, type,
-        fromYear: from_year, toYear: to_year,
-      });
-      if (!data || (Array.isArray(data) && !data.length)) return emptyResponse(`No NIBRS data found for offense '${offense}' at ${level} level.`);
-      if (Array.isArray(data)) return tableResponse(`FBI NIBRS data (${offense}) at ${level} level: ${data.length} records`, { rows: data as Record<string, unknown>[] });
-      return recordResponse(`FBI NIBRS data (${offense}) at ${level} level`, digestCrimeChart(data) as Record<string, unknown>);
+      const window = fbiYearWindow(from_year, to_year);
+      const data = await getNibrsData({ level, offense, state, ori, type, ...window });
+      const meta = { from: window.from, to: window.to, level, state, ori, offense, type: type ?? "counts" };
+      const scope = `offense '${offense}' at ${level} level, ${window.from} to ${window.to}`;
+      if (Array.isArray(data)) {
+        if (!data.length) return emptyResponse(`No NIBRS data returned for ${scope}.`, meta);
+        return tableResponse(`FBI NIBRS data for ${scope}: ${data.length} records`, { rows: data as Record<string, unknown>[], meta });
+      }
+      return recordResponse(`FBI NIBRS data for ${scope}`, digestCrimeChart(data) as Record<string, unknown>, meta);
     },
   },
 
-  // ── 10. Expanded Property (Supplemental) ─────────────────────────
+// ── 10. Expanded Property (Supplemental) ─────────────────────────
   {
     name: "fbi_expanded_property",
     description:

@@ -17,6 +17,7 @@ function brief(a: Accident): Record<string, unknown> {
     nNumber: a.nNumber ?? undefined,
     injury: a.injuryLevel,
     fatalities: a.fatalities ?? undefined,
+    totalAboard: a.totalAboard ?? undefined,
     damage: a.damage,
     location: a.location ?? undefined,
   };
@@ -44,7 +45,7 @@ export const tools: Tool<any, any>[] = [
   {
     name: "ntsb_search",
     description:
-      "Search NTSB aviation accidents/incidents by aircraft make/model, state, year, or fatal-only. Find the safety record of an aircraft type or accidents in a place/time. Ordered newest first.",
+      "Search NTSB aviation accidents/incidents by aircraft make/model, state, year, or fatal-only. Returns one row per event with the aircraft that match the filters. Injury totals apply to the event. Ordered newest first.",
     annotations: { title: "NTSB: Search Accidents", readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     parameters: z.object({
       make: z.string().optional().describe("Aircraft make (substring) — e.g. 'Cessna', 'Boeing', 'Robinson'"),
@@ -52,18 +53,30 @@ export const tools: Tool<any, any>[] = [
       state: z.string().optional().describe("2-letter state — e.g. 'AK'"),
       year: z.number().int().optional().describe("Event year — e.g. 2023"),
       fatal_only: z.boolean().optional().describe("Only events with a fatal highest-injury level"),
-      limit: z.number().int().max(100).default(20).describe("Max results (default 20)"),
+      limit: z.number().int().positive().max(100).default(20).describe("Max events (default 20)"),
+      offset: z.number().int().nonnegative().default(0).describe("Number of matching events to skip (default 0)"),
     }),
     execute: async (args) => {
       if (!args.make && !args.model && !args.state && !args.year && !args.fatal_only) {
         return emptyResponse("Provide at least one of: make, model, state, year, or fatal_only.");
       }
-      const { rows, total, ...status } = await searchAccidents({ make: args.make, model: args.model, state: args.state, year: args.year, fatalOnly: args.fatal_only, limit: args.limit });
-      if (!rows.length) return emptyResponse("No NTSB events match the criteria (2008-present extract).", { ...status });
-      return listResponse(
-        `${total.toLocaleString()} NTSB event(s) match, showing ${rows.length} (newest first)`,
-        { items: rows.map(brief), total, meta: { ...status } },
-      );
+      const { rows, total, ...status } = await searchAccidents({
+        make: args.make, model: args.model, state: args.state, year: args.year,
+        fatalOnly: args.fatal_only, limit: args.limit, offset: args.offset,
+      });
+      const period = args.year ? String(args.year) : "2008 to the latest indexed source data";
+      const end = args.offset + rows.length;
+      const meta = {
+        ...status, period, unit: "events", injuryCountUnit: "people per event",
+        aircraftScope: "aircraft matching the filters", limit: args.limit, offset: args.offset,
+        returnedCount: rows.length, total, nextOffset: rows.length && end < total ? end : undefined,
+      };
+      const summary = `${total.toLocaleString()} NTSB event(s) match in ${period}, showing ${rows.length} at offset ${args.offset} (newest first)`;
+      if (!rows.length) return emptyResponse(summary, meta);
+      return listResponse(summary, {
+        items: rows.map(row => ({ ...brief(row), eventId: row.eventId, matchedAircraft: row.matchedAircraft })),
+        total, meta,
+      });
     },
   },
   {

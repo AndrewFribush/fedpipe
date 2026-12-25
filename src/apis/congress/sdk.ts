@@ -47,6 +47,27 @@ export function currentCongress(): number {
   return Math.floor((year - 1789) / 2) + 1;
 }
 
+interface CongressPagination {
+  count?: number;
+  next?: string;
+}
+
+function nextPageOffset(page: CongressPagination | undefined, offset: number, returned: number): number | undefined {
+  if (page?.next) {
+    const raw = new URL(page.next, "https://api.congress.gov").searchParams.get("offset");
+    const next = Number(raw);
+    if (!Number.isSafeInteger(next) || returned === 0 || next !== offset + returned) {
+      throw new Error("Invalid Congress.gov pagination offset");
+    }
+    return next;
+  }
+  if (page?.count !== undefined && offset + returned < page.count) {
+    if (returned === 0) throw new Error("Congress.gov returned an empty page before the end of the results");
+    return offset + returned;
+  }
+  return undefined;
+}
+
 // ─── Reference data ──────────────────────────────────────────────────
 
 /** Single source of truth for bill type metadata. */
@@ -126,42 +147,70 @@ export async function searchBills(opts: {
   fromDateTime?: string;
   toDateTime?: string;
   sort?: string;
-} = {}): Promise<{ bills: CongressBill[] }> {
-  let path: string;
-  if (opts.congress) {
-    path = `/bill/${opts.congress}`;
-    if (opts.bill_type) path += `/${opts.bill_type.toLowerCase()}`;
-  } else {
-    // API supports /bill with no congress filter — lists all bills sorted by latest action
-    path = "/bill";
-  }
-
-  // Fetch more if we need to filter client-side
-  const fetchLimit = opts.query ? Math.min((opts.limit ?? 20) * 5, 250) : (opts.limit ?? 20);
-
-  const params = qp({
-    limit: fetchLimit,
-    offset: opts.offset ?? 0,
+} = {}): Promise<{
+  bills: CongressBill[];
+  total?: number;
+  offset: number;
+  nextOffset?: number;
+  scannedCount?: number;
+  matchedInScan?: number;
+}> {
+  if (opts.bill_type && !opts.congress) throw new Error("Filtering by bill type requires a Congress number.");
+  const path = opts.congress
+    ? `/bill/${opts.congress}${opts.bill_type ? `/${opts.bill_type.toLowerCase()}` : ""}`
+    : "/bill";
+  const limit = opts.limit ?? 20;
+  const offset = opts.offset ?? 0;
+  const filters = qp({
     sort: opts.sort ?? "updateDate+desc",
     fromDateTime: opts.fromDateTime,
     toDateTime: opts.toDateTime,
   });
+  const terms = opts.query?.toLowerCase().split(/\s+/).filter(Boolean) ?? [];
+  const fetchPage = (start: number, size: number) =>
+    api.get<{ bills: CongressBill[]; pagination?: CongressPagination }>(path, { ...filters, offset: start, limit: size });
 
-  const res = await api.get<{ bills?: CongressBill[] }>(path, params);
-
-  let bills = res.bills ?? [];
-
-  // Client-side keyword filtering since the API doesn't support text search
-  if (opts.query) {
-    const terms = opts.query.toLowerCase().split(/\s+/).filter(Boolean);
-    bills = bills.filter(b => {
-      const title = (b.title ?? "").toLowerCase();
-      return terms.some(t => title.includes(t));
-    });
-    bills = bills.slice(0, opts.limit ?? 20);
+  if (terms.length === 0) {
+    const page = await fetchPage(offset, limit);
+    return {
+      bills: page.bills,
+      total: page.pagination?.count,
+      offset,
+      nextOffset: nextPageOffset(page.pagination, offset, page.bills.length),
+    };
   }
 
-  return { bills };
+  const matches: { bill: CongressBill; offset: number }[] = [];
+  let scannedCount = 0;
+  let nextOffset: number | undefined = offset;
+  const scanLimit = 250;
+  while (nextOffset !== undefined && scannedCount < scanLimit) {
+    const start: number = nextOffset;
+    const page = await fetchPage(start, scanLimit - scannedCount);
+    page.bills.forEach((bill, index) => {
+      const title = (bill.title ?? "").toLowerCase();
+      if (terms.some(term => title.includes(term))) matches.push({ bill, offset: start + index });
+    });
+    scannedCount += page.bills.length;
+    nextOffset = nextPageOffset(page.pagination, start, page.bills.length);
+  }
+
+  return {
+    bills: matches.slice(0, limit).map(match => match.bill),
+    offset,
+    nextOffset: matches[limit]?.offset ?? nextOffset,
+    scannedCount,
+    matchedInScan: matches.length,
+  };
+}
+
+export function tallyCosponsorParties(cosponsors: CongressCosponsor[]): Record<string, number> {
+  const tally: Record<string, number> = {};
+  for (const cosponsor of cosponsors) {
+    const party = cosponsor.party ?? "?";
+    tally[party] = (tally[party] ?? 0) + 1;
+  }
+  return tally;
 }
 
 /** Get detailed information about a specific bill, including cosponsors with party breakdown. */
@@ -173,28 +222,42 @@ export async function getBillDetails(
   bill: CongressBillDetail;
   cosponsors: CongressCosponsor[];
   cosponsorPartyBreakdown: Record<string, number>;
+  cosponsorTotal?: number;
+  cosponsorStatus: "complete" | "partial" | "unavailable";
 }> {
   const res = await api.get<{ bill?: CongressBillDetail }>(`/bill/${congress}/${billType.toLowerCase()}/${billNumber}`);
   const bill = res.bill ?? (res as unknown as CongressBillDetail);
-
-  // Secondary call for cosponsors
-  let cosponsors: CongressCosponsor[] = [];
-  const cosponsorPartyBreakdown: Record<string, number> = {};
-  try {
-    const cRes = await api.get<{ cosponsors?: CongressCosponsor[] }>(
-      `/bill/${congress}/${billType.toLowerCase()}/${billNumber}/cosponsors`,
-      { limit: 250 },
-    );
-    cosponsors = cRes.cosponsors ?? [];
-    for (const c of cosponsors) {
-      const party = (c.party ?? "?") as string;
-      cosponsorPartyBreakdown[party] = (cosponsorPartyBreakdown[party] ?? 0) + 1;
-    }
-  } catch {
-    // Non-critical — some bills may not have cosponsors
+  if (!res.bill && bill.number === undefined && bill.title === undefined) {
+    throw new Error("Congress.gov response is missing the bill record");
   }
 
-  return { bill, cosponsors, cosponsorPartyBreakdown };
+  const cosponsors: CongressCosponsor[] = [];
+  let cosponsorTotal = bill.cosponsors?.count;
+  let cosponsorStatus: "complete" | "partial" | "unavailable" = "complete";
+  let offset: number | undefined = 0;
+  while (offset !== undefined) {
+    try {
+      const page = await getBillCosponsors(congress, billType, billNumber, { offset });
+      cosponsors.push(...page.cosponsors);
+      cosponsorTotal = page.total ?? cosponsorTotal;
+      if (!page.paginationKnown && cosponsorTotal === undefined) {
+        cosponsorStatus = "partial";
+        break;
+      }
+      offset = page.nextOffset ?? nextPageOffset({ count: cosponsorTotal }, offset, page.cosponsors.length);
+    } catch {
+      cosponsorStatus = cosponsors.length ? "partial" : "unavailable";
+      break;
+    }
+  }
+
+  return {
+    bill,
+    cosponsors,
+    cosponsorTotal: cosponsorTotal ?? (cosponsorStatus === "complete" ? cosponsors.length : undefined),
+    cosponsorStatus,
+    cosponsorPartyBreakdown: tallyCosponsorParties(cosponsors),
+  };
 }
 
 /** Search members of Congress by state, congress, and/or district. */
@@ -206,7 +269,11 @@ export async function searchMembers(opts: {
   fromDateTime?: string;
   toDateTime?: string;
   limit?: number;
-} = {}): Promise<{ members: CongressMember[] }> {
+} = {}): Promise<{ members: CongressMember[]; total?: number }> {
+  if (opts.district !== undefined && !opts.state) throw new Error("Filtering by district requires a state.");
+  if (opts.congress && opts.state && opts.district === undefined) {
+    throw new Error("Filtering by Congress and state together requires a district.");
+  }
   let path: string;
   if (opts.congress && opts.state && opts.district !== undefined) {
     // /member/congress/{congress}/{stateCode}/{district}
@@ -214,10 +281,6 @@ export async function searchMembers(opts: {
   } else if (opts.state && opts.district !== undefined) {
     // /member/{stateCode}/{district} — all-time members for a state+district
     path = `/member/${opts.state.toUpperCase()}/${opts.district}`;
-  } else if (opts.congress && opts.state) {
-    // Congress + state but no district — not a dedicated path, use congress path + query won't filter state
-    // Best approach: use /member/congress/{congress} and note state won't filter server-side for this combo
-    path = `/member/congress/${opts.congress}`;
   } else if (opts.state) {
     // /member/{stateCode}
     path = `/member/${opts.state.toUpperCase()}`;
@@ -235,8 +298,9 @@ export async function searchMembers(opts: {
     toDateTime: opts.toDateTime,
   });
 
-  const res = await api.get<{ members?: CongressMember[] }>(path, params);
-  return { members: res.members ?? [] };
+  const res = await api.get<{ members?: CongressMember[]; pagination?: CongressPagination }>(path, params);
+  if (!Array.isArray(res.members)) throw new Error("Congress.gov response is missing the member list");
+  return { members: res.members, total: res.pagination?.count };
 }
 
 /** Convert a calendar year to Congress number and session. */
@@ -269,28 +333,33 @@ export async function getHouseVotes(opts: {
   vote?: CongressVoteSummary;
   partyTally?: Record<string, Record<string, number>>;
   source?: string;
+  congress: number;
+  session?: number;
+  year?: number;
+  congressApiFailed?: boolean;
+  memberLookupFailed?: boolean;
 }> {
-  // Resolve congress+session from year if needed (API uses congress/session)
-  const resolvedOpts = { ...opts };
-  if (opts.year && !opts.congress) {
-    const { congress, session } = yearToCongress(opts.year);
-    resolvedOpts.congress = congress;
-    resolvedOpts.session = opts.session ?? session;
-  }
+  const override = opts.year === undefined ? undefined : yearToCongress(opts.year);
+  const congress = override?.congress ?? opts.congress ?? currentCongress();
+  const session = override?.session ?? opts.session ?? (opts.vote_number ? currentSession() : undefined);
+  const year = session === undefined ? undefined : congressSessionToYear(congress, session);
+  const resolvedOpts = { ...opts, congress, session, year };
 
-  // Try Congress.gov API first
+  let congressApiFailed = false;
   try {
-    const apiResult = await getHouseVotesFromApi(resolvedOpts);
+    const result = await getHouseVotesFromApi(resolvedOpts);
     const hasData = opts.vote_number
-      ? (apiResult.members?.length ?? 0) > 0 || apiResult.vote != null
-      : (apiResult.votes?.length ?? 0) > 0;
-    if (hasData) return apiResult;
+      ? (result.members?.length ?? 0) > 0 || result.vote != null
+      : (result.votes?.length ?? 0) > 0;
+    if (hasData) return { ...result, congress, session, year };
   } catch {
-    // API error — continue to clerk fallback
+    congressApiFailed = true;
   }
 
-  // Fall back to clerk.house.gov XML (1990–present)
-  return getHouseVotesFromClerk(opts);
+  const fallbackSession = session ?? currentSession();
+  const fallbackYear = congressSessionToYear(congress, fallbackSession);
+  const result = await getHouseVotesFromClerk({ ...resolvedOpts, session: fallbackSession, year: fallbackYear });
+  return { ...result, congress, session: fallbackSession, year: fallbackYear, congressApiFailed };
 }
 
 /** Fallback: Fetch House votes from clerk.house.gov XML (1990–present). */
@@ -330,7 +399,8 @@ async function getHouseVotesFromClerk(opts: {
     const xml = await resp.text();
 
     const parsed = parseXml<Record<string, unknown>>(xml);
-    const rc = (parsed["rollcall-vote"] ?? {}) as Record<string, unknown>;
+    const rc = parsed["rollcall-vote"] as Record<string, unknown> | undefined;
+    if (!rc || typeof rc !== "object") throw new Error("House Clerk response is missing the roll-call vote");
     const meta = (rc["vote-metadata"] ?? {}) as Record<string, unknown>;
     const voteDataNode = (rc["vote-data"] ?? {}) as Record<string, unknown>;
 
@@ -346,8 +416,9 @@ async function getHouseVotesFromClerk(opts: {
       voteType: String(meta["vote-type"] ?? ""),
     };
 
-    // Parse members from recorded-vote entries
-    const recordedVotes = (voteDataNode["recorded-vote"] ?? []) as Record<string, unknown>[];
+    // A Clerk summary can be present without a member breakdown.
+    const recordedVotes = voteDataNode["recorded-vote"];
+    if (!Array.isArray(recordedVotes)) return { vote, source: "clerk.house.gov" };
     const members: CongressVoteMember[] = recordedVotes.map((rv) => {
       const leg = (rv.legislator ?? {}) as Record<string, unknown>;
       return {
@@ -399,6 +470,7 @@ async function getHouseVotesFromApi(opts: {
   vote?: CongressVoteSummary;
   partyTally?: Record<string, Record<string, number>>;
   source?: string;
+  memberLookupFailed?: boolean;
 }> {
   const congressNum = opts.congress ?? currentCongress();
 
@@ -421,7 +493,8 @@ async function getHouseVotesFromApi(opts: {
       const res = await api.get<MemberVoteResponse>(
         `/house-vote/${congressNum}/${opts.session}/${opts.vote_number}/members`,
       );
-      const raw = res.houseRollCallVoteMemberVotes?.results ?? [];
+      const raw = res.houseRollCallVoteMemberVotes?.results;
+      if (!Array.isArray(raw)) throw new Error("Congress.gov vote response is missing its member list");
       const members: CongressVoteMember[] = raw.map((m) => ({
         ...m,
         party: m.voteParty,
@@ -451,9 +524,9 @@ async function getHouseVotesFromApi(opts: {
             Present: pt.presentTotal,
           };
         }
-        return { vote, partyTally, source: "api.congress.gov" };
+        return { vote, partyTally, memberLookupFailed: true, source: "api.congress.gov" };
       }
-      return { vote, source: "api.congress.gov" };
+      return { vote, memberLookupFailed: true, source: "api.congress.gov" };
     }
   }
 
@@ -629,14 +702,26 @@ export async function getBillTitles(
 /** Get cosponsors for a bill (standalone, with sort support). */
 export async function getBillCosponsors(
   congress: number, billType: string, billNumber: number,
-  opts: { limit?: number; sort?: string } = {},
-): Promise<{ cosponsors: CongressCosponsor[] }> {
-  const params = qp({ limit: opts.limit ?? 250, sort: opts.sort });
-  const res = await api.get<{ cosponsors?: CongressCosponsor[] }>(
+  opts: { limit?: number; sort?: string; offset?: number } = {},
+): Promise<{
+  cosponsors: CongressCosponsor[];
+  total?: number;
+  offset: number;
+  nextOffset?: number;
+  paginationKnown: boolean;
+}> {
+  const offset = opts.offset ?? 0;
+  const params = qp({ limit: opts.limit ?? 250, sort: opts.sort, offset });
+  const res = await api.get<{ cosponsors?: CongressCosponsor[]; pagination?: CongressPagination }>(
     `/bill/${congress}/${billType.toLowerCase()}/${billNumber}/cosponsors`,
     params,
   );
-  return { cosponsors: res.cosponsors ?? [] };
+  if (!Array.isArray(res.cosponsors)) throw new Error("Congress.gov response is missing its cosponsor list");
+  const nextOffset = nextPageOffset(res.pagination, offset, res.cosponsors.length);
+  return {
+    cosponsors: res.cosponsors, total: res.pagination?.count, offset, nextOffset,
+    paginationKnown: Boolean(res.pagination?.next || res.pagination?.count !== undefined || res.cosponsors.length < (opts.limit ?? 250)),
+  };
 }
 
 // ─── Member Details ──────────────────────────────────────────────────
@@ -845,15 +930,17 @@ export async function searchSummaries(opts: {
   fromDateTime?: string;
   toDateTime?: string;
   sort?: string;
-} = {}): Promise<{ summaries: CongressStandaloneSummary[] }> {
+} = {}): Promise<{ summaries: CongressStandaloneSummary[]; total?: number }> {
+  if (opts.billType && !opts.congress) throw new Error("Filtering by bill type requires a Congress number.");
   let path = "/summaries";
   if (opts.congress) {
     path += `/${opts.congress}`;
     if (opts.billType) path += `/${opts.billType.toLowerCase()}`;
   }
   const params = qp({ limit: opts.limit ?? 20, fromDateTime: opts.fromDateTime, toDateTime: opts.toDateTime, sort: opts.sort });
-  const res = await api.get<{ summaries?: CongressStandaloneSummary[] }>(path, params);
-  return { summaries: res.summaries ?? [] };
+  const res = await api.get<{ summaries?: CongressStandaloneSummary[]; pagination?: CongressPagination }>(path, params);
+  if (!Array.isArray(res.summaries)) throw new Error("Congress.gov response is missing the summaries array");
+  return { summaries: res.summaries, total: res.pagination?.count };
 }
 
 // ─── Congress Info ───────────────────────────────────────────────────
@@ -1358,6 +1445,8 @@ export async function getBillFullProfile(
   bill: CongressBillDetail;
   cosponsors: CongressCosponsor[];
   cosponsorPartyBreakdown: Record<string, number>;
+  cosponsorTotal?: number;
+  cosponsorStatus: "complete" | "partial" | "unavailable";
   actions: CongressAction[];
   summaries: CongressSummary[];
   committees: CongressCommitteeRef[];
@@ -1366,33 +1455,41 @@ export async function getBillFullProfile(
   textVersions: CongressTextVersion[];
   relatedBills: CongressRelatedBill[];
   titles: CongressBillTitle[];
+  failedSections: string[];
 }> {
   // First: get bill detail (also fetches cosponsors internally)
-  const { bill, cosponsors, cosponsorPartyBreakdown } = await getBillDetails(congress, billType, billNumber);
+  const details = await getBillDetails(congress, billType, billNumber);
 
-  // Then: parallel fetch all sub-resources
+  const failedSections: string[] = [];
+  async function fetchSection<T>(section: string, request: Promise<T>): Promise<T | undefined> {
+    try {
+      return await request;
+    } catch {
+      failedSections.push(section);
+      return undefined;
+    }
+  }
   const [actionsData, summariesData, committeesData, subjectsData, textData, relatedData, titlesData] = await Promise.all([
-    getBillActions(congress, billType, billNumber).catch(() => ({ actions: [] as CongressAction[] })),
-    getBillSummaries(congress, billType, billNumber).catch(() => ({ summaries: [] as CongressSummary[] })),
-    getBillCommittees(congress, billType, billNumber).catch(() => ({ committees: [] as CongressCommitteeRef[] })),
-    getBillSubjects(congress, billType, billNumber).catch(() => ({ subjects: [] as CongressSubject[], policyArea: undefined })),
-    getBillTextVersions(congress, billType, billNumber).catch(() => ({ textVersions: [] as CongressTextVersion[] })),
-    getBillRelatedBills(congress, billType, billNumber).catch(() => ({ relatedBills: [] as CongressRelatedBill[] })),
-    getBillTitles(congress, billType, billNumber).catch(() => ({ titles: [] as CongressBillTitle[] })),
+    fetchSection("actions", getBillActions(congress, billType, billNumber)),
+    fetchSection("summaries", getBillSummaries(congress, billType, billNumber)),
+    fetchSection("committees", getBillCommittees(congress, billType, billNumber)),
+    fetchSection("subjects", getBillSubjects(congress, billType, billNumber)),
+    fetchSection("textVersions", getBillTextVersions(congress, billType, billNumber)),
+    fetchSection("relatedBills", getBillRelatedBills(congress, billType, billNumber)),
+    fetchSection("titles", getBillTitles(congress, billType, billNumber)),
   ]);
 
   return {
-    bill,
-    cosponsors,
-    cosponsorPartyBreakdown,
-    actions: actionsData.actions,
-    summaries: summariesData.summaries,
-    committees: committeesData.committees,
-    subjects: subjectsData.subjects,
-    policyArea: subjectsData.policyArea,
-    textVersions: textData.textVersions,
-    relatedBills: relatedData.relatedBills,
-    titles: titlesData.titles,
+    ...details,
+    failedSections: failedSections.sort(),
+    actions: actionsData?.actions ?? [],
+    summaries: summariesData?.summaries ?? [],
+    committees: committeesData?.committees ?? [],
+    subjects: subjectsData?.subjects ?? [],
+    policyArea: subjectsData?.policyArea,
+    textVersions: textData?.textVersions ?? [],
+    relatedBills: relatedData?.relatedBills ?? [],
+    titles: titlesData?.titles ?? [],
   };
 }
 
@@ -1502,11 +1599,32 @@ export async function getCommitteeFullProfile(
 export async function getBillVotes(
   congress: number, billType: string, billNumber: number,
 ): Promise<{
-  houseVotes: { rollNumber: number; date?: string; vote?: CongressVoteSummary; members?: CongressVoteMember[]; partyTally?: Record<string, Record<string, number>>; source?: string }[];
-  senateVotes: { rollNumber: number; date?: string; vote?: SenateVoteSummary; members?: SenateVoteMember[]; partyTally?: Record<string, Record<string, number>> }[];
+  actionsChecked: number;
+  actionHistoryStatus: "complete" | "partial";
+  houseVotes: { rollNumber: number; date?: string; vote?: CongressVoteSummary; members?: CongressVoteMember[]; partyTally?: Record<string, Record<string, number>>; source?: string; lookupFailed?: boolean; congressApiFailed?: boolean; memberLookupFailed?: boolean }[];
+  senateVotes: { rollNumber: number; date?: string; vote?: SenateVoteSummary; members?: SenateVoteMember[]; partyTally?: Record<string, Record<string, number>>; lookupFailed?: boolean }[];
 }> {
-  // First get the bill's actions to find recorded votes
-  const { actions } = await getBillActions(congress, billType, billNumber);
+  const path = `/bill/${congress}/${billType.toLowerCase()}/${billNumber}/actions`;
+  const actions: CongressAction[] = [];
+  let actionHistoryStatus: "complete" | "partial" = "complete";
+  let offset: number | undefined = 0;
+  while (offset !== undefined) {
+    try {
+      const page: { actions?: CongressAction[]; pagination?: CongressPagination } =
+        await api.get(path, { limit: 100, offset });
+      if (!Array.isArray(page.actions)) throw new Error("Congress.gov action response is missing its action list");
+      actions.push(...page.actions);
+      if (page.pagination?.count === undefined && !page.pagination?.next && page.actions.length === 100) {
+        actionHistoryStatus = "partial";
+        break;
+      }
+      offset = nextPageOffset(page.pagination, offset, page.actions.length);
+    } catch (error) {
+      if (actions.length === 0) throw error;
+      actionHistoryStatus = "partial";
+      break;
+    }
+  }
 
   const houseRolls: { rollNumber: number; date?: string; session?: number }[] = [];
   const senateRolls: { rollNumber: number; date?: string; session?: number }[] = [];
@@ -1522,30 +1640,41 @@ export async function getBillVotes(
       if (chamber === "senate") {
         senateRolls.push({ rollNumber: rv.rollNumber, date: rv.date ?? action.actionDate, session: rv.sessionNumber });
       } else {
-        senateRolls.length; // just for clarity
         houseRolls.push({ rollNumber: rv.rollNumber, date: rv.date ?? action.actionDate, session: rv.sessionNumber });
       }
     }
   }
 
+  function voteSession(record: { session?: number; date?: string }) {
+    if (record.session === 1 || record.session === 2) return record.session;
+    const year = Number(record.date?.slice(0, 4));
+    const period = yearToCongress(year);
+    if (period.congress !== congress) throw new Error("The recorded vote has no valid session or date");
+    return period.session;
+  }
+
   // Fetch vote data in parallel
   const houseVotePromises = houseRolls.map(async (rv) => {
     try {
-      const session = rv.session ?? (rv.date ? (new Date(rv.date).getFullYear() % 2 === 1 ? 1 : 2) : currentSession());
+      const session = voteSession(rv);
       const data = await getHouseVotes({ congress, session, vote_number: rv.rollNumber });
-      return { rollNumber: rv.rollNumber, date: rv.date, vote: data.vote, members: data.members, partyTally: data.partyTally, source: data.source };
+      return {
+        rollNumber: rv.rollNumber, date: rv.date, vote: data.vote, members: data.members,
+        partyTally: data.partyTally, source: data.source,
+        congressApiFailed: data.congressApiFailed, memberLookupFailed: data.memberLookupFailed,
+      };
     } catch {
-      return { rollNumber: rv.rollNumber, date: rv.date };
+      return { rollNumber: rv.rollNumber, date: rv.date, lookupFailed: true };
     }
   });
 
   const senateVotePromises = senateRolls.map(async (rv) => {
     try {
-      const session = rv.session ?? (rv.date ? (new Date(rv.date).getFullYear() % 2 === 1 ? 1 : 2) : currentSession());
+      const session = voteSession(rv);
       const data = await getSenateVotes({ congress, session, vote_number: rv.rollNumber });
       return { rollNumber: rv.rollNumber, date: rv.date, vote: data.vote, members: data.members, partyTally: data.partyTally };
     } catch {
-      return { rollNumber: rv.rollNumber, date: rv.date };
+      return { rollNumber: rv.rollNumber, date: rv.date, lookupFailed: true };
     }
   });
 
@@ -1554,7 +1683,7 @@ export async function getBillVotes(
     Promise.all(senateVotePromises),
   ]);
 
-  return { houseVotes, senateVotes };
+  return { houseVotes, senateVotes, actionsChecked: actions.length, actionHistoryStatus };
 }
 
 // ─── Roll Call Votes (from clerk.house.gov & senate.gov XML) ─────────
@@ -1587,6 +1716,12 @@ function padVoteNumber(n: number): string {
 /** Convert congress number + session to calendar year. */
 function congressSessionToYear(congress: number, session: number): number {
   return (congress - 1) * 2 + 1788 + session;
+}
+
+function senateCount(value: unknown): number | null {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
+  const count = Number(value);
+  return Number.isSafeInteger(count) && count >= 0 ? count : null;
 }
 
 /**
@@ -1624,7 +1759,8 @@ export async function getSenateVotes(opts: {
     if (!resp.ok) throw new Error(`Senate vote fetch failed: ${resp.status} ${resp.statusText} (${url})`);
     const xml = await resp.text();
     const parsed = parseXml<{ roll_call_vote: Record<string, unknown> }>(xml);
-    const rc = parsed.roll_call_vote ?? {};
+    const rc = parsed.roll_call_vote;
+    if (!rc || typeof rc !== "object") throw new Error("Senate response is missing the roll-call vote");
 
     // Parse vote metadata
     const doc = rc.document as Record<string, unknown> | undefined;
@@ -1642,10 +1778,10 @@ export async function getSenateVotes(opts: {
       description: String(rc.vote_document_text ?? ""),
       majorityRequired: String(rc.majority_requirement ?? ""),
       count: {
-        yeas: Number(cnt.yeas) || 0,
-        nays: Number(cnt.nays) || 0,
-        present: Number(cnt.present) || 0,
-        absent: Number(cnt.absent) || 0,
+        yeas: senateCount(cnt.yeas),
+        nays: senateCount(cnt.nays),
+        present: senateCount(cnt.present),
+        absent: senateCount(cnt.absent),
       },
     };
 
@@ -1665,7 +1801,8 @@ export async function getSenateVotes(opts: {
 
     // Parse members
     const membersContainer = (rc.members ?? {}) as Record<string, unknown>;
-    const rawMembers = (membersContainer.member ?? []) as Record<string, unknown>[];
+    const rawMembers = membersContainer.member as Record<string, unknown>[] | undefined;
+    if (!Array.isArray(rawMembers)) return { vote };
     const members: SenateVoteMember[] = rawMembers.map((m) => ({
       fullName: String(m.member_full ?? ""),
       firstName: String(m.first_name ?? ""),
@@ -1696,7 +1833,8 @@ export async function getSenateVotes(opts: {
   if (!resp.ok) throw new Error(`Senate vote list fetch failed: ${resp.status} ${resp.statusText} (${listUrl})`);
   const xml = await resp.text();
   const parsed = parseXml<{ vote_summary: Record<string, unknown> }>(xml);
-  const summary = parsed.vote_summary ?? {};
+  const summary = parsed.vote_summary;
+  if (!summary || typeof summary !== "object") throw new Error("Senate response is missing the roll-call list");
   const rawVotes = ((summary.votes ?? {}) as Record<string, unknown>).vote ?? [];
   const voteArr = (Array.isArray(rawVotes) ? rawVotes : [rawVotes]) as Record<string, unknown>[];
 
@@ -1714,10 +1852,10 @@ export async function getSenateVotes(opts: {
       description: String(v.issue ?? ""),
       majorityRequired: "",
       count: {
-        yeas: Number(tally.yeas) || 0,
-        nays: Number(tally.nays) || 0,
-        present: 0,
-        absent: 0,
+        yeas: senateCount(tally.yeas),
+        nays: senateCount(tally.nays),
+        present: senateCount(tally.present),
+        absent: senateCount(tally.absent),
       },
     };
   });

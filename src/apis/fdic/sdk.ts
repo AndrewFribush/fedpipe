@@ -221,7 +221,11 @@ async function queryEndpoint<T>(
     agg_limit?: number;
   } = {},
 ): Promise<FdicApiResponse<T>> {
-  return client.get<FdicApiResponse<T>>(`/${endpoint}`, qp(opts));
+  const response = await client.get<FdicApiResponse<T>>(`/${endpoint}`, qp(opts));
+  if (!Array.isArray(response.data) || response.data.some(row => !row?.data || typeof row.data !== "object" || Array.isArray(row.data))) {
+    throw new Error(`FDIC ${endpoint} response is missing its record array`);
+  }
+  return response;
 }
 
 // ─── Public API ──────────────────────────────────────────────────────
