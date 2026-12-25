@@ -41,6 +41,9 @@ export interface NassRecord {
   state_alpha: string;
   state_name: string;
   county_name: string;
+  county_ansi?: string;
+  county_code?: string;
+  state_ansi?: string;
   year: number;
   freq_desc: string;
   begin_code: string;
@@ -69,11 +72,16 @@ export interface NassQueryParams {
 
 /** Get record count for a query (check before fetching — max 50,000). */
 export async function getCount(params: NassQueryParams): Promise<number> {
-  const data = await api.get<{ count: number }>("/api/get_counts", {
+  const data = await api.get<{ count?: unknown }>("/api/get_counts", {
     ...params as any,
     format: "json",
   });
-  return data.count ?? 0;
+  const raw = data?.count;
+  const count = typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : raw;
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) {
+    throw new Error("USDA QuickStats returned an invalid record count.");
+  }
+  return count;
 }
 
 /** Query agricultural statistics. Returns up to 50,000 records. */
@@ -82,7 +90,8 @@ export async function queryStats(params: NassQueryParams): Promise<NassRecord[]>
     ...params as any,
     format: "json",
   });
-  return data.data ?? [];
+  if (!Array.isArray(data?.data)) throw new Error("USDA QuickStats returned an invalid data response.");
+  return data.data;
 }
 
 /** Get valid values for a specific parameter (for discovery). */
@@ -136,6 +145,7 @@ export async function getPriceReceived(commodity: string, opts?: {
     state_alpha: opts?.state?.toUpperCase(),
     year: opts?.year,
     freq_desc: "ANNUAL",
+    agg_level_desc: opts?.state ? "STATE" : "NATIONAL",
   });
 }
 

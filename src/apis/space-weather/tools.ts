@@ -4,7 +4,7 @@
 
 import { z } from "zod";
 import type { Tool } from "fastmcp";
-import { getSolarCycle, getGeomagnetic, getCurrentConditions } from "./sdk.js";
+import { getSolarCycle, getGeomagneticCoverage, getCurrentConditions } from "./sdk.js";
 import { timeseriesResponse, recordResponse, emptyResponse } from "../../shared/response.js";
 
 export const tools: Tool<any, any>[] = [
@@ -56,26 +56,28 @@ export const tools: Tool<any, any>[] = [
       end: z.string().optional().describe("End date. Default: today."),
       index: z.enum(["Ap", "Kp"]).optional().describe("'Ap' = daily geomagnetic index (default). 'Kp' = 3-hourly planetary K-index (0-9)."),
       frequency: z.enum(["daily", "monthly"]).optional().describe("For Ap only: 'daily' (default) or 'monthly' mean. Kp is always 3-hourly."),
-      min_ap: z.number().optional().describe("Return only observations at/above this value — a storm filter. E.g. 50 = G2+ storm days. Applies to whichever index is selected."),
+      min_ap: z.number().optional().describe("Return observations at or above this threshold for the selected index. The threshold applies to the requested daily, monthly or 3-hourly observations."),
     }),
     execute: async ({ start, end, index, frequency, min_ap }) => {
-      const { points, index: idx, frequency: freq } = await getGeomagnetic({
-        start, end, index, frequency, minValue: min_ap,
-      });
-      if (!points.length) {
-        return emptyResponse(
-          min_ap != null
-            ? `No ${idx} observations >= ${min_ap} in that range (geomagnetically quiet).`
-            : "No geomagnetic data in that range.",
-        );
-      }
+      const coverage = await getGeomagneticCoverage({ start, end, index, frequency, minValue: min_ap });
+      const { points, index: idx, frequency: freq } = coverage;
+      const period = `${coverage.start} through ${coverage.end}`;
+      const meta = {
+        index: idx, frequency: freq, source: "GFZ Potsdam (IAGA)", sourceFailed: false,
+        start: coverage.start, end: coverage.end, unit: `${idx} index`, minValue: min_ap,
+        usableObservations: coverage.usableObservations, missingObservations: coverage.missingObservations,
+        returnedCount: Math.min(points.length, 10_000),
+      };
+      if (!coverage.usableObservations) return emptyResponse(`No usable ${idx} observations for ${period}.`, meta);
+      if (!points.length) return emptyResponse(`No ${idx} observations meeting the threshold of ${min_ap} for ${period}.`, meta);
       return timeseriesResponse(
-        `Geomagnetic ${idx} (${freq}): ${points.length} points${min_ap != null ? ` with ${idx} >= ${min_ap}` : ""}`,
+        `Geomagnetic ${idx} index (${freq}, ${period}): showing ${meta.returnedCount} of ${points.length} points${min_ap != null ? ` at or above ${min_ap}` : ""}`,
         {
           rows: points.map(p => ({ period: p.time, value: p.value })),
           dateKey: "period",
           valueKey: "value",
-          meta: { index: idx, frequency: freq, source: "GFZ Potsdam (IAGA)" },
+          maxRows: 10_000,
+          meta,
         },
       );
     },
@@ -84,7 +86,7 @@ export const tools: Tool<any, any>[] = [
   {
     name: "space_weather_current",
     description:
-      "Current space-weather conditions — the latest planetary Kp, the peak Kp over the last 24h, " +
+      "The latest planetary Kp, the peak Kp in the 24 hours ending at the latest Kp timestamp, " +
       "and the current NOAA storm scales: G (geomagnetic), S (solar radiation), R (radio blackout), " +
       "each 0-5. Source: NOAA SWPC (updated hourly).",
     annotations: { title: "Space Weather: Current Conditions", readOnlyHint: true },
@@ -92,17 +94,21 @@ export const tools: Tool<any, any>[] = [
     execute: async () => {
       const c = await getCurrentConditions();
       return recordResponse(
-        `Space weather now: Kp ${c.kpNow ?? "?"} (24h max ${c.kpMax24h ?? "?"}) — storms G=${c.gScale}, S=${c.solarRadiation}, R=${c.radioBlackout}`,
+        `NOAA SWPC: Kp ${c.kpNow ?? "unavailable"}, 24-hour peak ${c.kpMax24h ?? "unavailable"}${c.kpWindowEnd ? ` through ${c.kpWindowEnd} (${c.kpWindowObservations} readings)` : ""}. Storm scales G=${c.gScale}, S=${c.solarRadiation}, R=${c.radioBlackout}.`,
         {
           observed_at: c.observedAt,
           kp_now: c.kpNow,
           kp_max_24h: c.kpMax24h,
+          kp_window_start: c.kpWindowStart,
+          kp_window_end: c.kpWindowEnd,
+          kp_window_observations: c.kpWindowObservations,
+          recent_kp_truncated: c.recentKpTruncated,
           geomagnetic_storm_G: c.gScale,
           solar_radiation_S: c.solarRadiation,
           radio_blackout_R: c.radioBlackout,
           recent_kp_3h: c.recent,
         },
-        { source: "NOAA SWPC" },
+        { source: "NOAA SWPC", sourceFailed: false, unit: "Kp index and NOAA storm scale levels" },
       );
     },
   },

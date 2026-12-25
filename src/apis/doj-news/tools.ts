@@ -15,6 +15,7 @@ import {
   clearCache as sdkClearCache,
   type DojPressRelease,
   type DojBlogEntry,
+  type DojApiResponse,
 } from "./sdk.js";
 import { listResponse, recordResponse, emptyResponse, cleanHtml } from "../../shared/response.js";
 
@@ -48,48 +49,75 @@ function summarizeBlog(blog: DojBlogEntry): string {
   return parts.join("\n");
 }
 
+function newsPage<T extends Record<string, unknown>>(
+  label: string,
+  data: DojApiResponse<T>,
+  args: { page?: number; pagesize?: number; date?: string },
+  project: (entry: T) => Record<string, unknown>,
+) {
+  if (!Array.isArray(data?.results)) throw new Error("DOJ News returned an invalid list response.");
+  const { results } = data;
+  const resultset = data.metadata?.resultset;
+  const page = args.page ?? 0;
+  const pageSize = args.pagesize ?? 20;
+  const rawCount = resultset?.count;
+  const parsed = typeof rawCount === "string" && /^\d+$/.test(rawCount) ? Number(rawCount) : rawCount;
+  const total = typeof parsed === "number" && Number.isSafeInteger(parsed) && parsed >= results.length ? parsed : null;
+  if (total !== null && (results.length > 0 && total < page * pageSize + results.length ||
+      !results.length && page * pageSize < total)) {
+    throw new Error("DOJ News reported inconsistent list pagination.");
+  }
+  const period = args.date ? parseUnixDate(args.date) : "All source publication dates matching the query";
+  const moreAvailable = total !== null ? (page * pageSize + results.length) < total : results.length < pageSize ? false : undefined;
+  const meta = {
+    page, pageSize, date: args.date, period, unit: "publications", countAvailable: total !== null,
+    returnedCount: results.length, moreAvailable, sourceFailed: false,
+    nextPage: moreAvailable ? page + 1 : undefined,
+  };
+  if (!results.length) return emptyResponse(`No ${label} returned on page ${page} (${period}).`, { ...meta, total });
+  const output = JSON.parse(listResponse(
+    `${label}: ${total ?? "unknown"} total, showing ${results.length} (page ${page}, ${period})`,
+    { total: total ?? undefined, items: results.map(project), meta },
+  ));
+  output.data.total = total;
+  output.data.truncated = page > 0 || moreAvailable === true;
+  return JSON.stringify(output);
+}
+
 export const tools: Tool<any, any>[] = [
   {
     name: "doj_press_releases",
     description:
       "Search DOJ press releases (262K+ records covering all DOJ divisions).\n" +
       "Includes enforcement actions, indictments, settlements, and policy announcements.\n" +
-      "Filter by title keyword and sort by date.\n" +
+      "Filter by title keyword or publication date and sort by date.\n" +
       "Components: FBI, DEA, ATF, Civil Rights Division, Antitrust, USAO, and more.\n" +
       "Topics: Drug Trafficking, Cybercrime, National Security, Civil Rights, Financial Fraud, etc.",
     annotations: { title: "DOJ: Press Releases", readOnlyHint: true },
     parameters: z.object({
+      date: z.string().regex(/^\d+$/).optional().describe("Publication date as a Unix timestamp in seconds"),
       title: z.string().optional().describe("Filter by title keyword: 'cybercrime', 'antitrust', 'fentanyl', 'civil rights'"),
       sort: z.enum(["date", "created"]).optional().describe("Sort by: 'date' (press release date), 'created' (when added)"),
       direction: z.enum(["ASC", "DESC"]).optional().describe("Sort direction: 'DESC' (newest first, default), 'ASC' (oldest first)"),
-      pagesize: z.number().int().max(50).optional().describe("Results per page (default 20, max 50)"),
-      page: z.number().int().optional().describe("Page number (zero-indexed). Use with pagesize for pagination."),
+      pagesize: z.number().int().min(1).max(50).optional().describe("Results per page (default 20, max 50)"),
+      page: z.number().int().nonnegative().max(Math.floor(Number.MAX_SAFE_INTEGER / 50) - 1).optional().describe("Page number (zero-indexed). Use with pagesize for pagination."),
     }),
     execute: async (args) => {
       const data = await searchPressReleases({
         title: args.title,
+        date: args.date,
         sort: args.sort ?? "date",
         direction: args.direction ?? "DESC",
         pagesize: args.pagesize ?? 20,
         page: args.page,
       });
-      const total = data.metadata?.resultset?.count ?? "?";
-      const results = data.results ?? [];
-      if (!results.length) return emptyResponse("No press releases found.");
-
-      return listResponse(
-        `DOJ Press Releases: ${total} total, showing ${results.length} (page ${data.metadata?.resultset?.page ?? 0})`,
-        {
-          total: typeof total === "number" ? total : undefined,
-          items: results.map(pr => ({
-            uuid: pr.uuid,
-            title: pr.title,
-            date: parseUnixDate(pr.date),
-            components: pr.component?.map(c => c.name),
-            url: pr.url,
-          })),
-        },
-      );
+      return newsPage("DOJ Press Releases", data, args, pr => ({
+        uuid: pr.uuid,
+        title: pr.title,
+        date: parseUnixDate(pr.date),
+        components: pr.component?.map(c => c.name),
+        url: pr.url,
+      }));
     },
   },
 
@@ -134,8 +162,8 @@ export const tools: Tool<any, any>[] = [
     parameters: z.object({
       sort: z.enum(["date", "created"]).optional().describe("Sort by"),
       direction: z.enum(["ASC", "DESC"]).optional().describe("Sort direction: 'DESC' (newest first), 'ASC'"),
-      pagesize: z.number().int().max(50).optional().describe("Results per page (default 20, max 50)"),
-      page: z.number().int().optional().describe("Page number (zero-indexed)"),
+      pagesize: z.number().int().min(1).max(50).optional().describe("Results per page (default 20, max 50)"),
+      page: z.number().int().nonnegative().max(Math.floor(Number.MAX_SAFE_INTEGER / 50) - 1).optional().describe("Page number (zero-indexed)"),
     }),
     execute: async (args) => {
       const data = await searchBlogEntries({
@@ -144,25 +172,15 @@ export const tools: Tool<any, any>[] = [
         pagesize: args.pagesize ?? 20,
         page: args.page,
       });
-      const total = data.metadata?.resultset?.count ?? "?";
-      const results = data.results ?? [];
-      if (!results.length) return emptyResponse("No blog entries found.");
-
-      return listResponse(
-        `DOJ Blog Entries: ${total} total, showing ${results.length} (page ${data.metadata?.resultset?.page ?? 0})`,
-        {
-          total: typeof total === "number" ? total : undefined,
-          items: results.map(blog => ({
-            uuid: blog.uuid,
-            title: blog.title,
-            date: parseUnixDate(blog.date),
-            components: blog.component?.map(c => c.name),
-            topic: blog.topic ? cleanHtml(blog.topic) : undefined,
-            url: blog.url,
-            teaser: blog.teaser ? cleanHtml(blog.teaser).slice(0, 300) : undefined,
-          })),
-        },
-      );
+      return newsPage("DOJ Blog Entries", data, args, blog => ({
+        uuid: blog.uuid,
+        title: blog.title,
+        date: parseUnixDate(blog.date),
+        components: blog.component?.map(c => c.name),
+        topic: blog.topic ? cleanHtml(blog.topic) : undefined,
+        url: blog.url,
+        teaser: blog.teaser ? cleanHtml(blog.teaser).slice(0, 300) : undefined,
+      }));
     },
   },
 

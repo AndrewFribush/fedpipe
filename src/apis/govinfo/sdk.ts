@@ -25,6 +25,13 @@ const api = createClient({
   cacheTtlMs: 60 * 60 * 1000, // 1 hour — published docs don't change
 });
 
+const publicContent = createClient({
+  baseUrl: "https://www.govinfo.gov",
+  name: "govinfo-content",
+  rateLimit: { perSecond: 3, burst: 8 },
+  cacheTtlMs: 60 * 60 * 1000,
+});
+
 // ─── Types ───────────────────────────────────────────────────────────
 
 /** Publication Result. */
@@ -37,8 +44,9 @@ export interface PublicationResult {
 
 /** Search Result. */
 export interface SearchResult {
-  total: number;
+  total: number | null;
   results: PublicationResult[];
+  nextPage?: string;
 }
 
 /** Bill Text Result. */
@@ -51,6 +59,7 @@ export interface BillTextResult {
   textLength: number;
   truncated: boolean;
   text: string;
+  failedRoutes?: string[];
 }
 
 // ─── Reference Data ──────────────────────────────────────────────────
@@ -95,16 +104,38 @@ export const billVersions = {
 
 // ─── Internal Helpers ────────────────────────────────────────────────
 
-/** Fetch raw text/HTML content. Uses raw fetch (not the JSON client) since these return HTML/text. */
-async function fetchRawText(url: string): Promise<string | null> {
-  const key = process.env.DATA_GOV_API_KEY || "";
-  const sep = url.includes("?") ? "&" : "?";
-  try {
-    const res = await fetch(`${url}${sep}api_key=${key}`);
-    if (!res.ok) return null;
-    return await res.text();
-  } catch {
-    return null;
+const API_ORIGIN = "https://api.govinfo.gov";
+const PUBLIC_ORIGIN = "https://www.govinfo.gov";
+
+function fetchRawText(link: string): Promise<string> {
+  const url = new URL(link, API_ORIGIN);
+  if (url.username || url.password || (url.origin !== API_ORIGIN && url.origin !== PUBLIC_ORIGIN)) {
+    throw new Error("GovInfo returned a text download link outside its published hosts.");
+  }
+  // A link can include its own authentication query. Use the existing client
+  // configuration for the API host and no credentials for the public host.
+  for (const field of [...url.searchParams.keys()]) {
+    if (field.toLowerCase() === "api_key") url.searchParams.delete(field);
+  }
+  return (url.origin === API_ORIGIN ? api : publicContent).getText(url.pathname + url.search);
+}
+
+function nextOffsetMark(value: unknown, current: string): string | undefined {
+  if (value && typeof value === "object" && "offsetMark" in value) value = value.offsetMark;
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const mark = /^https?:\/\//i.test(value) || /^(?:\/[^?]*)?\?.*\boffsetMark=/.test(value)
+    ? new URL(value, API_ORIGIN).searchParams.get("offsetMark")
+    : value;
+  return mark && mark !== current ? mark : undefined;
+}
+
+function notFound(error: unknown): boolean {
+  return error instanceof Error && /\bHTTP (404|410)\b/.test(error.message);
+}
+
+export class GovInfoBillFailure extends Error {
+  constructor(readonly packageId: string, readonly failedRoutes: string[]) {
+    super(`GovInfo failed to retrieve bill text for ${packageId}. ${failedRoutes.join(" ")}`);
   }
 }
 
@@ -122,6 +153,7 @@ export async function searchPublications(params: {
   collection?: string;
   congress?: number;
   pageSize?: number;
+  offsetMark?: string;
   sortBy?: "relevance" | "date";
 }): Promise<SearchResult> {
   // The search service takes filters as field operators inside the query
@@ -135,15 +167,20 @@ export async function searchPublications(params: {
   const body: Record<string, unknown> = {
     query,
     pageSize: params.pageSize ?? 10,
-    offsetMark: "*",
+    offsetMark: params.offsetMark ?? "*",
     ...(params.sortBy === "date" ? { sorts: [{ field: "publishdate", sortOrder: "DESC" }] } : {}),
   };
 
-  const res = await api.post<{ count?: number; results?: Record<string, unknown>[] }>("/search", body);
+  const res = await api.post<{ count?: number; results?: Record<string, unknown>[]; nextPage?: unknown }>("/search", body);
+  if (!Array.isArray(res?.results) || res.results.some(row => !row || typeof row !== "object" || Array.isArray(row)) ||
+      (res.count !== undefined && (!Number.isSafeInteger(res.count) || res.count < res.results.length))) {
+    throw new Error("GovInfo returned an invalid search response.");
+  }
 
   return {
-    total: res.count ?? res.results?.length ?? 0,
-    results: (res.results ?? []).map(r => ({
+    total: res.count ?? null,
+    nextPage: nextOffsetMark(res.nextPage, params.offsetMark ?? "*"),
+    results: res.results.map(r => ({
       title: (r.title as string) || "",
       packageId: (r.packageId as string) || "",
       dateIssued: (r.dateIssued as string) || "",
@@ -153,11 +190,12 @@ export async function searchPublications(params: {
 }
 
 /** Search for CBO cost estimates and committee reports. */
-export async function searchCboReports(query: string, pageSize?: number): Promise<SearchResult> {
+export async function searchCboReports(query: string, pageSize?: number, offsetMark?: string): Promise<SearchResult> {
   return searchPublications({
     query: `${query} CBO`,
     collection: "CRPT",
     pageSize: pageSize ?? 10,
+    offsetMark,
   });
 }
 
@@ -168,10 +206,17 @@ export async function getPackageSummary(packageId: string): Promise<Record<strin
 
 /** Get sub-documents (granules) within a package. */
 export async function getPackageGranules(packageId: string, pageSize = 5): Promise<Record<string, unknown>[]> {
-  const res = await api.get<{ granules?: Record<string, unknown>[] }>(
-    `/packages/${packageId}/granules`, { pageSize },
+  return (await getGranulePage(packageId, pageSize, "*")).granules;
+}
+
+async function getGranulePage(packageId: string, pageSize: number, offsetMark: string) {
+  const res = await api.get<{ granules?: Record<string, unknown>[]; nextPage?: unknown }>(
+    `/packages/${packageId}/granules`, { pageSize, offsetMark },
   );
-  return res.granules ?? [];
+  if (!Array.isArray(res?.granules) || res.granules.some(row => !row || typeof row !== "object" || Array.isArray(row))) {
+    throw new Error("GovInfo returned an invalid granule list.");
+  }
+  return { granules: res.granules, nextPage: nextOffsetMark(res.nextPage, offsetMark) };
 }
 
 /**
@@ -205,33 +250,63 @@ export async function getBillText(opts: {
       break;
     } catch (e) {
       lastErr = e;
-      if (!/HTTP 404/.test(String((e as Error)?.message))) throw e;
-    }
-  }
-  if (!meta) throw lastErr;
-  const download = (meta.download ?? {}) as Record<string, unknown>;
-
-  let text = "";
-  let textSource = "";
-
-  // Primary: the htm link is pre-formatted text inside <pre> tags
-  const htmLink = download.txtLink ?? download.htmlLink ?? meta.htmlLink ?? meta.txtLink;
-  if (htmLink) {
-    const raw = await fetchRawText(htmLink as string);
-    if (raw) { text = stripHtml(raw); textSource = "GovInfo text"; }
-  }
-
-  // Fallback: try granule-level text for packages without a top-level download
-  if (!text) {
-    const granules = await getPackageGranules(packageId, 5);
-    for (const g of granules) {
-      const gLink = (g as Record<string, unknown>).htmlLink ?? (g as Record<string, unknown>).txtLink;
-      if (gLink) {
-        const raw = await fetchRawText(gLink as string);
-        if (raw) { text = stripHtml(raw); textSource = "GovInfo granule"; break; }
+      if (!notFound(e)) {
+        throw new GovInfoBillFailure(packageId, [`Package metadata: ${e instanceof Error ? e.message : "request failed"}`]);
       }
     }
   }
+  if (!meta) throw lastErr;
+
+  let text = "";
+  let textSource = "";
+  const failedRoutes: string[] = [];
+  const seenLinks = new Set<string>();
+  async function tryTextLinks(links: unknown[], source: string) {
+    for (const link of links) {
+      if (typeof link !== "string" || !link || seenLinks.has(link)) continue;
+      seenLinks.add(link);
+      try {
+        text = stripHtml(await fetchRawText(link));
+        if (text) {
+          textSource = source;
+          return;
+        }
+      } catch (error) {
+        if (!notFound(error)) {
+          failedRoutes.push(`${source}: ${error instanceof Error ? error.message : "download failed"}`);
+        }
+      }
+    }
+  }
+
+  const download = (meta.download ?? {}) as Record<string, unknown>;
+  await tryTextLinks([download.txtLink, download.htmlLink, meta.htmlLink, meta.txtLink], "GovInfo text");
+
+  const seenOffsets = new Set<string>();
+  let offset: string | undefined = "*";
+  while (!text && offset !== undefined) {
+    if (seenOffsets.has(offset)) {
+      failedRoutes.push("GovInfo granule pagination repeated a cursor.");
+      break;
+    }
+    seenOffsets.add(offset);
+    try {
+      const page = await getGranulePage(packageId, 5, offset);
+      for (const granule of page.granules) {
+        const granuleDownload = (granule.download ?? {}) as Record<string, unknown>;
+        await tryTextLinks([granule.txtLink, granule.htmlLink, granuleDownload.txtLink, granuleDownload.htmlLink], "GovInfo granule");
+        if (text) break;
+      }
+      offset = page.nextPage;
+    } catch (error) {
+      if (!notFound(error)) {
+        failedRoutes.push(`GovInfo granules: ${error instanceof Error ? error.message : "request failed"}`);
+      }
+      break;
+    }
+  }
+
+  if (!text && failedRoutes.length) throw new GovInfoBillFailure(packageId, failedRoutes);
 
   const maxLen = opts.maxLength === 0 ? Infinity : (opts.maxLength || 100_000);
   const truncated = text.length > maxLen;
@@ -245,10 +320,12 @@ export async function getBillText(opts: {
     textLength: text.length,
     truncated,
     text: truncated ? text.substring(0, maxLen) : text,
+    ...(failedRoutes.length ? { failedRoutes } : {}),
   };
 }
 
 /** Clear cached responses. */
 export function clearCache(): void {
   api.clearCache();
+  publicContent.clearCache();
 }

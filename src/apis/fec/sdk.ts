@@ -9,7 +9,8 @@
  * Docs: https://api.open.fec.gov/developers/
  */
 
-import { createClient } from "../../shared/client.js";
+import { z } from "zod";
+import { createClient, qp, type Params } from "../../shared/client.js";
 
 // ─── Client ──────────────────────────────────────────────────────────
 
@@ -29,6 +30,8 @@ export interface FecPagination {
   per_page: number;
   count: number;
   pages: number;
+  is_count_exact?: boolean;
+  last_indexes?: Record<string, string | number | boolean | null> | null;
 }
 
 /** Fec Candidate. */
@@ -155,6 +158,13 @@ export interface FecIndependentExpenditure {
   expenditure_description: string | null;
   category_code_full: string | null;
   election_type: string | null;
+  most_recent?: boolean | null;
+  amendment_indicator?: string | null;
+  amendment_number?: number | null;
+  transaction_id?: string | null;
+  back_reference_transaction_id?: string | null;
+  file_number?: number | null;
+  sub_id?: string | null;
   [key: string]: unknown;
 }
 
@@ -279,8 +289,59 @@ export async function getTopCandidates(opts: {
     sort_null_only: "false",
     per_page: opts.per_page ?? 20,
     page: 1,
-    is_active_candidate: "true",
   });
+}
+
+const cursorIndex = z.union([z.number().int().nonnegative(), z.string().regex(/^\d+$/)]);
+const cursorDate = z.string().regex(/^\d{4}-\d{2}-\d{2}(?:[T ].+)?$/)
+  .refine(date => Number.isFinite(Date.parse(date)));
+const cursorAmount = z.union([z.number(), z.string().regex(/^-?\d+(?:\.\d+)?$/)]);
+const cursorBase = {
+  last_index: cursorIndex.optional().describe("Last index from pagination.last_indexes"),
+  sort_null_only: z.boolean().optional().describe("Cursor is in the null-valued portion of the sort"),
+  sort: z.string().regex(/^-?[a-z][a-z0-9_]*$/i).optional().describe("OpenFEC sort field, prefixed by - for descending. Reuse the same sort on later pages."),
+};
+export const contributionCursor = z.object({
+  ...cursorBase,
+  last_contribution_receipt_date: cursorDate.nullish(),
+  last_contribution_receipt_amount: cursorAmount.nullish(),
+});
+export const disbursementCursor = z.object({
+  ...cursorBase,
+  last_disbursement_date: cursorDate.nullish(),
+  last_disbursement_amount: cursorAmount.nullish(),
+});
+export const expenditureCursor = z.object({
+  ...cursorBase,
+  last_expenditure_date: cursorDate.nullish(),
+  last_expenditure_amount: cursorAmount.nullish(),
+  last_office_total_ytd: cursorAmount.nullish(),
+  last_support_oppose_indicator: z.enum(["S", "O"]).nullish(),
+});
+
+function scheduleParams(cursor: Partial<Record<string, string | number | boolean | null>>, defaultSort: string) {
+  const { sort, last_index, sort_null_only, ...values } = cursor;
+  const sortField = String(sort ?? defaultSort).replace(/^-/, "");
+  const sortKey = `last_${sortField}`;
+  const sortValue = values[sortKey];
+  const cursorFields = Object.keys(values).filter(key => values[key] !== undefined);
+  const inNulls = sort_null_only ?? (sortValue === null);
+  const invalidCursor = last_index === undefined
+    ? cursorFields.length > 0 || inNulls
+    : (sortValue == null && sortField !== "sub_id" && !inNulls) || (sortValue != null && inNulls);
+  if (cursorFields.some(key => key !== sortKey) || invalidCursor) {
+    throw new Error("Use last_index and the OpenFEC cursor value for the selected sort, or sort_null_only for a null sort value.");
+  }
+  return qp({ [sortKey]: sortValue, sort: sort ?? defaultSort, last_index, sort_null_only: inNulls });
+}
+
+async function getSchedule<T>(path: string, params: Params): Promise<FecSearchResult<T>> {
+  const data = await api.get<FecSearchResult<T>>(path, params);
+  if (!Array.isArray(data?.results) || !data.pagination ||
+      !Number.isSafeInteger(data.pagination.count) || data.pagination.count < 0) {
+    throw new Error("OpenFEC returned an invalid schedules response.");
+  }
+  return data;
 }
 
 /** Get itemized disbursements (Schedule B) for a committee — shows exactly who received money. */
@@ -289,18 +350,16 @@ export async function getCommitteeDisbursements(opts: {
   cycle?: number;
   recipient_name?: string;
   per_page?: number;
-  sort?: string;
-}): Promise<FecSearchResult<FecDisbursement>> {
-  const params: Record<string, string | number | undefined> = {
+} & z.infer<typeof disbursementCursor>): Promise<FecSearchResult<FecDisbursement>> {
+  const params: Params = {
     committee_id: opts.committee_id,
     per_page: opts.per_page ?? 20,
-    sort: opts.sort ?? "-disbursement_date",
-    sort_null_only: "false",
+    ...scheduleParams(disbursementCursor.parse(opts), "-disbursement_date"),
   };
   if (opts.cycle) params.two_year_transaction_period = opts.cycle;
   if (opts.recipient_name) params.recipient_name = opts.recipient_name;
 
-  return api.get<FecSearchResult<FecDisbursement>>("/schedules/schedule_b/", params);
+  return getSchedule<FecDisbursement>("/schedules/schedule_b/", params);
 }
 
 /**
@@ -319,9 +378,8 @@ export async function getIndividualContributions(opts: {
   min_amount?: number;
   max_amount?: number;
   per_page?: number;
-  sort?: string;
-}): Promise<FecSearchResult<FecContribution>> {
-  const params: Record<string, string | number | undefined> = {
+} & z.infer<typeof contributionCursor>): Promise<FecSearchResult<FecContribution>> {
+  const params: Params = {
     committee_id: opts.committee_id,
     contributor_name: opts.contributor_name,
     contributor_employer: opts.contributor_employer,
@@ -329,12 +387,12 @@ export async function getIndividualContributions(opts: {
     contributor_state: opts.contributor_state,
     min_amount: opts.min_amount,
     max_amount: opts.max_amount,
+    is_individual: "true",
     per_page: opts.per_page ?? 20,
-    sort: opts.sort ?? "-contribution_receipt_date",
-    sort_null_only: "false",
+    ...scheduleParams(contributionCursor.parse(opts), "-contribution_receipt_date"),
   };
   if (opts.cycle) params.two_year_transaction_period = opts.cycle;
-  return api.get<FecSearchResult<FecContribution>>("/schedules/schedule_a/", params);
+  return getSchedule<FecContribution>("/schedules/schedule_a/", params);
 }
 
 /**
@@ -348,38 +406,58 @@ export async function getIndependentExpenditures(opts: {
   support_oppose?: string; // "S" = support, "O" = oppose
   cycle?: number;
   per_page?: number;
-  sort?: string;
-}): Promise<FecSearchResult<FecIndependentExpenditure>> {
-  return api.get<FecSearchResult<FecIndependentExpenditure>>("/schedules/schedule_e/", {
+} & z.infer<typeof expenditureCursor>): Promise<FecSearchResult<FecIndependentExpenditure>> {
+  return getSchedule<FecIndependentExpenditure>("/schedules/schedule_e/", {
     candidate_id: opts.candidate_id,
     committee_id: opts.committee_id,
     support_oppose_indicator: opts.support_oppose,
+    most_recent: "true",
     cycle: opts.cycle,
     per_page: opts.per_page ?? 20,
-    sort: opts.sort ?? "-expenditure_date",
-    sort_null_only: "false",
+    ...scheduleParams(expenditureCursor.parse(opts), "-expenditure_date"),
   });
 }
 
 /**
  * Get total independent expenditures for a candidate, split into supporting vs.
- * opposing (Schedule E totals/by_candidate). Returns exact aggregate totals
- * (2-3 rows: S, O, and occasionally an unspecified row) — no pagination needed.
+ * opposing (Schedule E totals/by_candidate). Fetches every page before returning.
  */
 export async function getOutsideSpendingTotals(opts: {
   candidate_id: string;
   cycle?: number;
   election_full?: boolean; // aggregate across the full election period (default true)
 }): Promise<FecIETotalsByCandidate[]> {
-  const res = await api.get<FecSearchResult<FecIETotalsByCandidate>>(
-    "/schedules/schedule_e/totals/by_candidate/",
-    {
-      candidate_id: opts.candidate_id,
-      cycle: opts.cycle,
-      election_full: String(opts.election_full ?? true),
-    },
-  );
-  return res.results ?? [];
+  const rows: FecIETotalsByCandidate[] = [];
+  let pages = 1;
+  let count = 0;
+  for (let page = 1; page <= pages; page++) {
+    const { pagination, results } = await api.get<FecSearchResult<FecIETotalsByCandidate>>(
+      "/schedules/schedule_e/totals/by_candidate/",
+      {
+        candidate_id: opts.candidate_id, cycle: opts.cycle, page,
+        election_full: String(opts.election_full ?? true),
+        sort: ["-cycle", "candidate_id", "support_oppose_indicator"],
+      },
+    );
+    if (!Array.isArray(results) || !pagination || pagination.page !== page ||
+        !Number.isSafeInteger(pagination.pages) || pagination.pages < 0 ||
+        !Number.isSafeInteger(pagination.count) || pagination.count < 0 ||
+        pagination.is_count_exact === false || (pagination.count > 0 && !results.length)) {
+      throw new Error("OpenFEC returned incomplete outside-spending pagination.");
+    }
+    if (page === 1) {
+      pages = pagination.pages;
+      count = pagination.count;
+    } else if (pages !== pagination.pages || count !== pagination.count) {
+      throw new Error("OpenFEC outside-spending pagination changed between requests. Retry the query.");
+    }
+    if (results.some(row => !row || !Number.isFinite(row.total))) {
+      throw new Error("OpenFEC returned an invalid outside-spending amount.");
+    }
+    rows.push(...results);
+  }
+  if (rows.length !== count) throw new Error("OpenFEC returned fewer or more outside-spending rows than advertised.");
+  return rows;
 }
 
 /** Clear cached responses. */

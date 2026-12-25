@@ -8,22 +8,36 @@ import { getLeadingCausesOfDeath, getLifeExpectancy, getMortalityRates, getPlace
 } from "./sdk.js";
 import { tableResponse, emptyResponse } from "../../shared/response.js";
 
+function cappedTable(summary: string, rows: Record<string, unknown>[], limit: number, scope: Record<string, unknown>) {
+  const moreAvailable = rows.length > limit;
+  const returnedCount = Math.min(limit, rows.length);
+  const meta = { ...scope, returnedCount, limit, moreAvailable, sourceFailed: false };
+  if (!rows.length) return emptyResponse(`No matching records for ${summary}.`, meta);
+  const description = `${summary}: showing ${returnedCount} ${returnedCount === 1 ? "record" : "records"}` +
+    (moreAvailable ? " (more matching records available)" : "");
+  const response = tableResponse(description, { rows, maxRows: limit, meta });
+  if (!moreAvailable) return response;
+  const result = JSON.parse(response);
+  result.data.total = null;
+  return JSON.stringify(result);
+}
+
 export const tools: Tool<any, any>[] = [
   {
     name: "cdc_causes_of_death",
     description: "Get leading causes of death in the U.S. by state and year.\nData from 1999–2017. Causes include heart disease, cancer, kidney disease, etc.",
     annotations: { title: "CDC: Causes of Death", readOnlyHint: true },
     parameters: z.object({
-      state: z.string().optional().describe("Full state name: 'New York', 'California', 'Texas'. Omit for all states"),
+      state: z.string().optional().describe("Full state name: 'New York', 'California', 'Texas'. Use United States for national rows. Omit for all geographies."),
       year: z.number().int().optional().describe("Year (1999–2017). Omit for all years"),
-      limit: z.number().int().max(1000).default(200).describe("Max records (default 200)"),
+      exclude_all_causes: z.boolean().default(false).describe("Exclude the all-causes aggregate before ranking"),
+      limit: z.number().int().min(1).max(1000).default(200).describe("Max records (default 200)"),
     }),
-    execute: async ({ state, year, limit }) => {
-      const data = await getLeadingCausesOfDeath({ state, year, limit });
-      if (!data.length) return emptyResponse(`No death data found${state ? ` for ${state}` : ""}${year ? ` in ${year}` : ""}.`);
-      return tableResponse(
-        `Leading causes of death: ${data.length} records${state ? ` for ${state}` : ""}${year ? ` (${year})` : ""}`,
-        { rows: data },
+    execute: async ({ state, year, limit, exclude_all_causes }) => {
+      const rows = await getLeadingCausesOfDeath({ state, year, limit: limit + 1, excludeAllCauses: exclude_all_causes });
+      return cappedTable(
+        `Leading causes of death for ${state ?? "all geographies"} (${year ?? "1999–2017"}, death counts and age-adjusted rates)`,
+        rows, limit, { state, period: year ?? "1999–2017", rankingUnit: "deaths", excludesAllCauses: exclude_all_causes },
       );
     },
   },
@@ -50,18 +64,17 @@ export const tools: Tool<any, any>[] = [
 
   {
     name: "cdc_mortality_rates",
-    description: "Get provisional age-adjusted death rates by cause, sex, and state (quarterly, 2020–present).\nCauses: 'All causes', 'Heart disease', 'Cancer', 'COVID-19', 'Drug overdose', 'Suicide', etc.\nReturns rate_overall, rate_sex_female, rate_sex_male, and per-state rates.",
+    description: "Get provisional age-adjusted death rates by cause, sex, and state for the 12 months ending with each quarter.\nCauses: 'All causes', 'Heart disease', 'Cancer', 'COVID-19', 'Drug overdose', 'Suicide', etc.\nReturns rate_overall, rate_sex_female, rate_sex_male, and per-state rates.",
     annotations: { title: "CDC: Mortality Rates", readOnlyHint: true },
     parameters: z.object({
-      quarter: z.string().optional().describe("Quarter: '2024 Q4', '2025 Q1'. Omit for all."),
+      quarter: z.string().optional().describe("Quarter ending the 12-month measurement window, such as 2024 Q4. Omit for all."),
       cause: z.string().optional().describe("'All causes', 'Heart disease', 'Cancer', 'COVID-19', 'Drug overdose', 'Suicide', 'Diabetes', 'Alzheimer disease'"),
       rate_type: z.enum(["Age-adjusted", "Crude"]).optional().describe("Rate type (default: Age-adjusted)"),
       state: z.string().optional().describe("State filter (name or 2-letter code) — returns just that state's rate column alongside overall/sex rates instead of all ~50 rate_<state> columns"),
-      limit: z.number().int().max(1000).default(200).describe("Max records (default 200)"),
+      limit: z.number().int().min(1).max(1000).default(200).describe("Max records (default 200)"),
     }),
     execute: async ({ quarter, cause, rate_type, state, limit }) => {
-      const data = await getMortalityRates({ quarter, cause, rateType: rate_type, limit });
-      if (!data.length) return emptyResponse("No mortality rate data found.");
+      const data = await getMortalityRates({ quarter, cause, rateType: rate_type, limit: limit + 1 });
       let rows: Record<string, unknown>[] = data;
       if (state) {
         // The dataset is one wide row per cause with ~50 rate_<state> columns —
@@ -78,9 +91,10 @@ export const tools: Tool<any, any>[] = [
           [stateCol]: (r as Record<string, unknown>)[stateCol] ?? null,
         }));
       }
-      return tableResponse(
-        `Mortality rates: ${rows.length} records${quarter ? ` (${quarter})` : ""}${cause ? ` for ${cause}` : ""}${state ? ` — ${state}` : ""}`,
-        { rows },
+      const period = quarter ? `12 months ending ${quarter}` : "12 months ending with each reported quarter";
+      return cappedTable(
+        `Mortality rates (${period})${cause ? ` for ${cause}` : ""}${state ? `, ${state}` : ""}`,
+        rows, limit, { period, rateType: rate_type ?? "Age-adjusted", state, cause, unitField: "unit" },
       );
     },
   },
@@ -98,35 +112,32 @@ export const tools: Tool<any, any>[] = [
     parameters: z.object({
       state: z.string().optional().describe("Two-letter state code: 'NY', 'CA', 'TX'. Omit for all."),
       measure: z.string().optional().describe("Measure ID: 'OBESITY', 'DIABETES', 'CSMOKING', 'DEPRESSION', 'BINGE', 'SLEEP', 'BPHIGH', 'LPA', 'ACCESS2', 'FOODINSECU', 'LONELINESS', 'HOUSINSECU'"),
-      limit: z.number().int().max(1000).default(200).describe("Max records (default 200)"),
+      limit: z.number().int().min(1).max(1000).default(200).describe("Max records (default 200)"),
     }),
     execute: async ({ state, measure, limit }) => {
-      const data = await getPlacesHealth({ state, measure, limit });
-      if (!data.length) return emptyResponse(`No PLACES health data found${state ? ` for ${state}` : ""}.`);
-      return tableResponse(
-        `PLACES county health: ${data.length} records${state ? ` for ${state}` : ""}${measure ? ` (${measure})` : ""}`,
-        { rows: data },
+      const rows = await getPlacesHealth({ state, measure, limit: limit + 1 });
+      return cappedTable(
+        `PLACES county crude prevalence (%)${state ? ` for ${state}` : ""}${measure ? ` (${measure})` : ""}`,
+        rows, limit, { state, measure, period: "2022 or 2023 BRFSS, see row year", releaseYear: 2025, unit: "%" },
       );
     },
   },
 
   {
     name: "cdc_places_city",
-    description: "Get city-level health indicators from CDC PLACES — obesity, diabetes, smoking, depression, sleep, " +
-      "blood pressure, mental health, and 30+ more measures for every U.S. city with population > 50,000.\n" +
-      "Each row contains ALL measures for a city as separate columns (e.g. obesity_crudeprev, diabetes_crudeprev).",
+    description: "Get CDC 500 Cities prevalence estimates for 27 measures across the cities included in the 2019 release. " +
+      "Uses 2016 and 2017 BRFSS data. Each city row includes separate crude and age-adjusted measure columns.",
     annotations: { title: "CDC: City Health Indicators", readOnlyHint: true },
     parameters: z.object({
       state: z.string().optional().describe("Two-letter state code: 'NY', 'CA', 'TX'"),
       city: z.string().optional().describe("City name (partial match): 'Los Angeles', 'Chicago'"),
-      limit: z.number().int().max(1000).default(200).describe("Max records (default 200)"),
+      limit: z.number().int().min(1).max(1000).default(200).describe("Max records (default 200)"),
     }),
     execute: async ({ state, city, limit }) => {
-      const data = await getPlacesCityHealth({ state, city, limit });
-      if (!data.length) return emptyResponse(`No PLACES city health data found${city ? ` for ${city}` : ""}.`);
-      return tableResponse(
-        `PLACES city health: ${data.length} cities${state ? ` in ${state}` : ""}${city ? ` matching '${city}'` : ""}`,
-        { rows: data },
+      const rows = await getPlacesCityHealth({ state, city, limit: limit + 1 });
+      return cappedTable(
+        `500 Cities prevalence (%) from 2016 and 2017 BRFSS, 2019 release${state ? ` in ${state}` : ""}${city ? ` matching '${city}'` : ""}`,
+        rows, limit, { releaseYear: 2019, surveyYears: [2016, 2017], measureCount: 27, unit: "%", state, city },
       );
     },
   },
@@ -140,14 +151,13 @@ export const tools: Tool<any, any>[] = [
     parameters: z.object({
       state: z.string().optional().describe("Full state name: 'New York', 'California'. Omit for all."),
       year: z.number().int().optional().describe("Year (2020–present). Omit for all."),
-      limit: z.number().int().max(1000).default(200).describe("Max records (default 200)"),
+      limit: z.number().int().min(1).max(1000).default(200).describe("Max records (default 200)"),
     }),
     execute: async ({ state, year, limit }) => {
-      const data = await getWeeklyDeaths({ state, year, limit });
-      if (!data.length) return emptyResponse(`No weekly death data found${state ? ` for ${state}` : ""}.`);
-      return tableResponse(
-        `Weekly death surveillance: ${data.length} records${state ? ` for ${state}` : ""}${year ? ` (${year})` : ""}`,
-        { rows: data },
+      const rows = await getWeeklyDeaths({ state, year, limit: limit + 1 });
+      return cappedTable(
+        `Weekly death counts${state ? ` for ${state}` : ""} (${year ?? "all source years"})`,
+        rows, limit, { state, period: year ?? "All source years", frequency: "weekly", unit: "deaths" },
       );
     },
   },

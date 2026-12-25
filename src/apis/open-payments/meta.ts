@@ -13,11 +13,11 @@ export default {
     "CMS Open Payments — tracks payments from pharmaceutical and medical device companies to doctors and teaching hospitals. 15M+ payment records per year. Search by company, doctor, state, or specialty. No API key required.",
   workflow:
     "Use open_payments_search to find payments by company/doctor/state → open_payments_top for highest payments → " +
-    "open_payments_top_doctors for aggregate totals per doctor → cross-reference with fda_drug_events for the same company's drugs → " +
+    "open_payments_top_doctors for aggregate totals per CMS profile ID → cross-reference with fda_drug_events for the same company's drugs → " +
     "lobbying_search for the company's lobbying spend → clinical_trials_search for their clinical trials.",
   tips:
     "Company names: 'Pfizer', 'Novo Nordisk', 'Johnson & Johnson'. States: 'CA', 'TX', 'NY'. " +
-    "Specialties: 'Cardiology', 'Orthopedic', 'Psychiatry'. Years: 2018-2024 available. " +
+    "Specialties: 'Cardiology', 'Orthopedic', 'Psychiatry'. Available program years vary by payment type. " +
     "Dataset IDs are auto-discovered from the CMS metastore — new years are picked up automatically.",
   domains: ["health", "finance"],
   crossRef: [

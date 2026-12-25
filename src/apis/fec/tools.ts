@@ -15,6 +15,10 @@ import {
   getIndependentExpenditures,
   getOutsideSpendingTotals,
   CANDIDATE_STATUS,
+  contributionCursor,
+  disbursementCursor,
+  expenditureCursor,
+  type FecPagination,
   type FecCandidate,
   type FecCommittee,
   type FecFinancialTotals,
@@ -68,6 +72,18 @@ function summarizeFinancials(t: FecFinancialTotals) {
 
 function fmtUsd(n: number): string {
   return `$${n.toLocaleString()}`;
+}
+
+function scheduleMeta(pagination: FecPagination, returnedCount: number, cycle?: number) {
+  return {
+    pagination,
+    returnedCount,
+    hasCursor: Boolean(pagination.last_indexes && Object.keys(pagination.last_indexes).length),
+    cycle,
+    period: cycle ? `Two-year cycle ending in ${cycle}` : "All source periods matching the query",
+    unit: "USD",
+    sourceFailed: false,
+  };
 }
 
 export const tools: Tool<any, any>[] = [
@@ -185,7 +201,7 @@ export const tools: Tool<any, any>[] = [
   {
     name: "fec_top_candidates",
     description:
-      "Get top candidates ranked by total money raised for a given office and election cycle.",
+      "Rank all matching candidates, including inactive candidates, by reported receipts in US dollars for the selected office and election year.",
     annotations: { title: "FEC: Top Candidates by Fundraising", readOnlyHint: true },
     parameters: z.object({
       office: z.enum(["H", "S", "P"]).describe("Office: H=House, S=Senate, P=President"),
@@ -196,21 +212,24 @@ export const tools: Tool<any, any>[] = [
     execute: async ({ office, election_year, state, per_page }) => {
       const officeNames: Record<string, string> = { H: "House", S: "Senate", P: "President" };
       const data = await getTopCandidates({ office, election_year, state, per_page });
-      const results = data.results ?? [];
-      if (!results.length) return emptyResponse(`No results found for ${officeNames[office] ?? office} ${election_year}.`);
+      if (!Array.isArray(data?.results) || !data.pagination) throw new Error("OpenFEC returned an invalid candidate totals response.");
+      const results = data.results;
+      const meta = { office: officeNames[office] ?? office, electionYear: election_year, activeOnly: false, unit: "USD", sourceFailed: false, pagination: data.pagination };
+      if (!results.length) return emptyResponse(`No results found for ${officeNames[office] ?? office} ${election_year}.`, meta);
       return tableResponse(
-        `Top ${officeNames[office] ?? office} candidates by fundraising (${election_year}): ${results.length} results${state ? `, state: ${state}` : ""}`,
+        `Top ${officeNames[office] ?? office} candidates by fundraising (${election_year}): showing ${results.length} of ${data.pagination.count} matching candidates (USD)${state ? `, state: ${state}` : ""}`,
         {
           rows: results.map(c => ({
             name: c.name ?? null,
             candidateId: c.candidate_id ?? null,
             party: c.party_full ?? c.party ?? null,
             state: c.state ?? null,
-            receipts: c.receipts ?? 0,
-            disbursements: c.disbursements ?? 0,
-            cashOnHand: c.cash_on_hand_end_period ?? 0,
+            receipts: c.receipts ?? null,
+            disbursements: c.disbursements ?? null,
+            cashOnHand: c.cash_on_hand_end_period ?? null,
           })),
-          meta: { office: officeNames[office] ?? office, electionYear: election_year },
+          total: data.pagination.count,
+          meta,
         },
       );
     },
@@ -219,7 +238,7 @@ export const tools: Tool<any, any>[] = [
   {
     name: "fec_committee_disbursements",
     description:
-      "Get itemized disbursements from a PAC or committee — shows exactly which candidates and committees received money, how much, and when.\n" +
+      "Get itemized Schedule B disbursements from a PAC or committee. Copy pagination.last_indexes to continue with the same sort and filters.\n" +
       "This is the KEY tool for conflict-of-interest investigations: trace direct money from named industry PACs to named politicians.\n" +
       "Example: fec_committee_disbursements(committee_id='C00004275', cycle=2022, recipient_name='Crapo') shows ABA BankPAC donations to Sen. Crapo (verified live).\n" +
       "WORKFLOW: (1) fec_search_committees(name='Company', committee_type='Q') to find PAC ID, (2) this tool with recipient_name filter.\n" +
@@ -227,22 +246,25 @@ export const tools: Tool<any, any>[] = [
       "Common PAC IDs: ABA BankPAC=C00004275, Wells Fargo=C00034595, Citigroup=C00008474, Goldman Sachs=C00350744, Pfizer=C00016683, Merck=C00097485.",
     annotations: { title: "FEC: Committee Disbursements", readOnlyHint: true },
     parameters: z.object({
+      ...disbursementCursor.shape,
       committee_id: z.string().describe("FEC committee ID (e.g. 'C00016683' for Pfizer PAC). Get from fec_search_committees."),
       cycle: z.number().int().optional().describe("Election cycle year (e.g. 2024, 2026). Must be even year."),
       recipient_name: z.string().optional().describe("Filter to specific recipient: 'Pelosi', 'McConnell', 'NRCC', 'DSCC'"),
-      per_page: z.number().int().max(100).default(20).describe("Results per page (default 20)"),
+      per_page: z.number().int().min(1).max(100).default(20).describe("Results per page (default 20)"),
     }),
-    execute: async ({ committee_id, cycle, recipient_name, per_page }) => {
-      const data = await getCommitteeDisbursements({ committee_id, cycle, recipient_name, per_page });
+    execute: async (args) => {
+      const { committee_id, cycle } = args;
+      const data = await getCommitteeDisbursements(args);
       let results = data.results ?? [];
-      if (!results.length) return emptyResponse(`No disbursements found for committee ${committee_id}.`);
+      const paging = scheduleMeta(data.pagination, results.length, args.cycle);
+      if (!results.length) return emptyResponse(`No disbursements found for committee ${committee_id}.`, paging);
       // Conduit committees (ActBlue/WinRed) report aggregate memo rows with
       // null amounts, and FEC sorts those first regardless — put itemized
       // rows with real amounts on top.
       results = [...results].sort((a, b) => Number(b.disbursement_amount != null) - Number(a.disbursement_amount != null));
 
       return tableResponse(
-        `Disbursements from ${results[0]?.committee?.name ?? committee_id}: ${data.pagination.count} total, showing ${results.length}` +
+        `Disbursements from ${results[0]?.committee?.name ?? committee_id}: ${data.pagination.count} ${data.pagination.is_count_exact === false ? "estimated matches" : "total matches"}, showing ${results.length} on this page (USD, ${paging.period})` +
           (results.some(r => r.disbursement_amount == null) ? " (rows with null amounts are conduit-committee aggregates — use recipient_name to find itemized rows)" : ""),
         {
           rows: results.map(d => ({
@@ -256,7 +278,7 @@ export const tools: Tool<any, any>[] = [
             memo: d.memo_text,
           })),
           total: data.pagination.count,
-          meta: { committeeId: committee_id, committeeName: results[0]?.committee?.name ?? null },
+          meta: { ...paging, committeeId: committee_id, committeeName: results[0]?.committee?.name ?? null },
         },
       );
     },
@@ -265,12 +287,13 @@ export const tools: Tool<any, any>[] = [
   {
     name: "fec_individual_contributions",
     description:
-      "Get itemized individual contributions (Schedule A) — who donated to a committee, their employer and occupation, amount, and date.\n" +
+      "Get individual-only Schedule A receipts with donor, employer, occupation, amount, and date. Copy pagination.last_indexes to continue with the same sort and filters.\n" +
       "This is the KEY tool for donor research: 'who funds this candidate and where do they work?'\n" +
       "The full dataset is ~123M records, so ALWAYS pass a filter — typically committee_id (the recipient committee) and/or contributor_name/employer.\n" +
       "WORKFLOW: (1) fec_search_committees or fec_search_candidates to find the committee_id, (2) this tool filtered by committee_id, optionally narrowing by contributor_employer (e.g. 'Goldman Sachs') or contributor_state.",
     annotations: { title: "FEC: Individual Contributions", readOnlyHint: true },
     parameters: z.object({
+      ...contributionCursor.shape,
       committee_id: z.string().optional().describe("Recipient FEC committee ID (e.g. 'C00401224'). Get from fec_search_committees."),
       contributor_name: z.string().optional().describe("Donor name to filter by, e.g. 'Smith'"),
       contributor_employer: z.string().optional().describe("Donor employer, e.g. 'Goldman Sachs'"),
@@ -287,9 +310,10 @@ export const tools: Tool<any, any>[] = [
       }
       const data = await getIndividualContributions(args);
       const results = data.results ?? [];
-      if (!results.length) return emptyResponse("No individual contributions found for the given filters.");
+      const paging = scheduleMeta(data.pagination, results.length, args.cycle);
+      if (!results.length) return emptyResponse("No individual contributions found for the given filters.", paging);
       return tableResponse(
-        `${data.pagination.count.toLocaleString()} individual contributions match, showing ${results.length}`,
+        `${data.pagination.count.toLocaleString()} ${data.pagination.is_count_exact === false ? "estimated" : "matching"} individual contributions, showing ${results.length} on this page (USD, ${paging.period})`,
         {
           rows: results.map(c => ({
             contributor: c.contributor_name,
@@ -302,7 +326,7 @@ export const tools: Tool<any, any>[] = [
             type: c.receipt_type_full,
           })),
           total: data.pagination.count,
-          meta: { committeeId: args.committee_id ?? null },
+          meta: { ...paging, individualOnly: true, committeeId: args.committee_id ?? null },
         },
       );
     },
@@ -311,12 +335,13 @@ export const tools: Tool<any, any>[] = [
   {
     name: "fec_independent_expenditures",
     description:
-      "Get itemized independent expenditures (Schedule E) — outside spending by Super PACs and other groups FOR or AGAINST a candidate (ad buys, mailers, etc.).\n" +
+      "Get itemized Schedule E outside spending supporting or opposing a candidate. Includes current reports and reports with undetermined version. Copy pagination.last_indexes to continue with the same sort and filters.\n" +
       "This is the KEY tool for tracking outside money: 'how much did Super PACs spend against Senator X?'\n" +
       "Filter by candidate_id (most common), committee_id (the spender), and/or support_oppose ('S'=support, 'O'=oppose).\n" +
       "WORKFLOW: (1) fec_search_candidates to find candidate_id, (2) this tool filtered by candidate_id. Use fec_outside_spending_by_candidate for totals instead of line items.",
     annotations: { title: "FEC: Independent Expenditures", readOnlyHint: true },
     parameters: z.object({
+      ...expenditureCursor.shape,
       candidate_id: z.string().optional().describe("Target FEC candidate ID (e.g. 'P80000722'). Get from fec_search_candidates."),
       committee_id: z.string().optional().describe("Spending committee ID (the Super PAC making the expenditure)"),
       support_oppose: z.enum(["S", "O"]).optional().describe("'S' = supporting the candidate, 'O' = opposing"),
@@ -329,9 +354,10 @@ export const tools: Tool<any, any>[] = [
       }
       const data = await getIndependentExpenditures(args);
       const results = data.results ?? [];
-      if (!results.length) return emptyResponse("No independent expenditures found for the given filters.");
+      const paging = scheduleMeta(data.pagination, results.length, args.cycle);
+      if (!results.length) return emptyResponse("No independent expenditures found for the given filters.", paging);
       return tableResponse(
-        `${data.pagination.count.toLocaleString()} independent expenditures match, showing ${results.length}`,
+        `${data.pagination.count.toLocaleString()} ${data.pagination.is_count_exact === false ? "estimated" : "matching"} independent expenditures, showing ${results.length} on this page (USD, ${paging.period})`,
         {
           rows: results.map(e => ({
             spender: e.committee?.name ?? e.committee_name,
@@ -341,9 +367,17 @@ export const tools: Tool<any, any>[] = [
             date: e.expenditure_date,
             payee: e.payee_name,
             purpose: e.expenditure_description,
+            mostRecent: e.most_recent ?? null,
+            reportVersion: e.most_recent === true ? "current" : e.most_recent === false ? "superseded" : "unknown",
+            amendmentIndicator: e.amendment_indicator,
+            amendmentNumber: e.amendment_number,
+            transactionId: e.transaction_id,
+            backReferenceTransactionId: e.back_reference_transaction_id,
+            fileNumber: e.file_number,
+            subId: e.sub_id,
           })),
           total: data.pagination.count,
-          meta: { candidateId: args.candidate_id ?? null },
+          meta: { ...paging, candidateId: args.candidate_id ?? null },
         },
       );
     },
@@ -353,31 +387,36 @@ export const tools: Tool<any, any>[] = [
     name: "fec_outside_spending_by_candidate",
     description:
       "Get TOTAL independent (outside) spending supporting vs. opposing a candidate (Schedule E totals).\n" +
-      "Use this for an exact summary — 'how much outside money supported vs. opposed this candidate?' — instead of paginating raw line items.\n" +
+      "Fetches all matching totals in US dollars, grouped by full election period by default or by two-year cycle on request.\n" +
       "For the itemized breakdown of who spent it, use fec_independent_expenditures.",
     annotations: { title: "FEC: Outside Spending Summary", readOnlyHint: true },
     parameters: z.object({
       candidate_id: z.string().describe("Target FEC candidate ID (e.g. 'P80000722'). Get from fec_search_candidates."),
       cycle: z.number().int().optional().describe("Election cycle year (even year, e.g. 2024)"),
+      election_full: z.boolean().default(true).describe("Use the full election period (true) or two-year cycles (false)"),
     }),
-    execute: async ({ candidate_id, cycle }) => {
-      const rows = await getOutsideSpendingTotals({ candidate_id, cycle });
-      if (!rows.length) return emptyResponse(`No independent expenditures found for candidate ${candidate_id}.`);
+    execute: async ({ candidate_id, cycle, election_full }) => {
+      const rows = await getOutsideSpendingTotals({ candidate_id, cycle, election_full });
+      const period = election_full ? "full election period" : "two-year election cycle";
+      const scope = cycle ? `${period}, cycle filter ${cycle}` : `${period}, all matching cycles`;
+      const meta = { candidateId: candidate_id, cycle, electionFull: election_full, period, unit: "USD", sourceFailed: false };
+      if (!rows.length) return emptyResponse(`No independent expenditures found for candidate ${candidate_id} (${scope}).`, meta);
       let support = 0;
       let oppose = 0;
       for (const r of rows) {
-        if (r.support_oppose_indicator === "S") support += r.total ?? 0;
-        else if (r.support_oppose_indicator === "O") oppose += r.total ?? 0;
+        if (r.support_oppose_indicator === "S") support += r.total;
+        else if (r.support_oppose_indicator === "O") oppose += r.total;
       }
       return tableResponse(
-        `Candidate ${candidate_id}: ${fmtUsd(support)} supporting, ${fmtUsd(oppose)} opposing (outside spending${cycle ? `, ${cycle} cycle` : ""})`,
+        `Candidate ${candidate_id}: ${fmtUsd(support)} supporting, ${fmtUsd(oppose)} opposing (outside spending, ${scope}; ${Math.min(rows.length, 10_000)} of ${rows.length} rows shown)`,
         {
           rows: rows.map(r => ({
             supportOppose: r.support_oppose_indicator === "S" ? "support" : r.support_oppose_indicator === "O" ? "oppose" : "unspecified",
             total: r.total,
             cycle: r.cycle,
           })),
-          meta: { candidateId: candidate_id, totalSupport: support, totalOppose: oppose },
+          maxRows: 10_000,
+          meta: { ...meta, totalSupport: support, totalOppose: oppose },
         },
       );
     },

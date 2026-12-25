@@ -60,11 +60,11 @@ function esc(v: string | number): string {
 }
 
 export const DATASETS = {
-  leading_death: { id: "bi63-dtpu", name: "Leading Causes of Death", description: "U.S. leading causes of death by state and year (1999–present)" },
+  leading_death: { id: "bi63-dtpu", name: "Leading Causes of Death", description: "U.S. leading causes of death by geography and year (1999–2017)" },
   life_expectancy: { id: "w9j2-ggv5", name: "Life Expectancy", description: "Life expectancy at birth by race (All Races, Black, White) and sex (1900–2018)" },
-  mortality_rates: { id: "489q-934x", name: "Provisional Mortality Rates", description: "Quarterly age-adjusted death rates by cause, sex, and state (2020–present)" },
+  mortality_rates: { id: "489q-934x", name: "Provisional Mortality Rates", description: "Age-adjusted death rates by cause, sex, and state for 12 months ending with each quarter" },
   places_county: { id: "swc5-untb", name: "PLACES: County Health", description: "County-level health indicators: obesity, diabetes, smoking, depression, sleep, etc. (BRFSS-based)" },
-  places_city: { id: "dxpw-cm5u", name: "PLACES: City Health", description: "City-level health indicators: obesity, diabetes, smoking, depression, sleep, etc. (BRFSS-based)" },
+  places_city: { id: "dxpw-cm5u", name: "500 Cities: City Health", description: "2019 release with 27 city-level measures using 2016 and 2017 BRFSS data" },
   covid_cases: { id: "pwn4-m3yp", name: "COVID-19 Cases & Deaths", description: "COVID-19 weekly cases and deaths by state (through early 2023)" },
   covid_conditions: { id: "hk9y-quqm", name: "COVID-19 Conditions", description: "COVID-19 deaths by contributing condition, age group, and state" },
   weekly_deaths: { id: "r8kw-7aab", name: "Weekly Death Surveillance", description: "Provisional weekly death counts by state: COVID-19, pneumonia, influenza, total deaths (updated weekly, 2020–present)" },
@@ -91,22 +91,25 @@ export async function queryDataset(datasetId: string, opts: {
   order?: string;    // SODA $order: "year DESC"
   limit?: number;    // max rows (default 1000)
 } = {}): Promise<CdcRecord[]> {
-  return api.get<CdcRecord[]>(`/${datasetId}.json`, {
+  const rows = await api.get<CdcRecord[]>(`/${datasetId}.json`, {
     "$where": opts.where,
     "$select": opts.select,
     "$group": opts.group,
     "$order": opts.order,
     "$limit": opts.limit ?? 1000,
   });
+  if (!Array.isArray(rows)) throw new Error("CDC Socrata returned an invalid query response.");
+  return rows;
 }
 
 /** Leading causes of death by state/year. */
 export async function getLeadingCausesOfDeath(opts?: {
-  state?: string; year?: number; limit?: number;
+  state?: string; year?: number; limit?: number; excludeAllCauses?: boolean;
 }): Promise<CdcRecord[]> {
   const clauses: string[] = [];
   if (opts?.state) clauses.push(stateClause("state", opts.state));
   if (opts?.year) clauses.push(`year = '${esc(opts.year)}'`);
+  if (opts?.excludeAllCauses) clauses.push("cause_name != 'All causes'");
   return queryDataset(DATASETS.leading_death.id, {
     where: clauses.length ? clauses.join(" AND ") : undefined,
     order: "deaths DESC",
@@ -129,7 +132,7 @@ export async function getLifeExpectancy(opts?: {
   });
 }
 
-/** Provisional mortality rates by cause, sex, and state (dataset 489q-934x, quarterly, 2020–present). */
+/** Provisional mortality rates for the 12 months ending with each quarter (dataset 489q-934x). */
 export async function getMortalityRates(opts?: {
   quarter?: string; cause?: string; rateType?: string; limit?: number;
 }): Promise<CdcRecord[]> {
@@ -153,15 +156,16 @@ export async function getPlacesHealth(opts?: {
   const clauses: string[] = [];
   if (opts?.state) clauses.push(stateClause("stateabbr", opts.state));
   if (opts?.measure) clauses.push(`measureid = '${esc(opts.measure.toUpperCase())}'`);
+  clauses.push("data_value_type = 'Crude prevalence'");
   return queryDataset(DATASETS.places_county.id, {
-    where: clauses.length ? clauses.join(" AND ") : undefined,
-    select: "stateabbr, statedesc, locationname, measureid, short_question_text, data_value, data_value_type, totalpopulation, category",
+    where: clauses.join(" AND "),
+    select: "stateabbr, statedesc, locationname, measureid, short_question_text, data_value, data_value_type, totalpopulation, category, year, data_value_unit",
     order: "data_value DESC",
     limit: opts?.limit ?? 200,
   });
 }
 
-/** PLACES city-level health indicators (obesity, diabetes, smoking, depression, etc.). */
+/** 500 Cities 2019 release: 27 city-level measures using 2016 and 2017 BRFSS data. */
 export async function getPlacesCityHealth(opts?: {
   state?: string; measure?: string; city?: string; limit?: number;
 }): Promise<CdcRecord[]> {

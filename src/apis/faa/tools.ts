@@ -47,14 +47,17 @@ export const tools: Tool<any, any>[] = [
     parameters: z.object({
       name: z.string().describe("Owner name (substring, case-insensitive) — e.g. 'NETJETS', 'GOOGLE', 'WALMART'"),
       state: z.string().optional().describe("2-letter registrant state filter — e.g. 'NV'"),
-      limit: z.number().int().max(100).default(25).describe("Max results (default 25)"),
+      limit: z.number().int().min(1).max(100).default(25).describe("Max results (default 25)"),
     }),
     execute: async (args) => {
       const { rows, total, ...status } = await searchByOwner(args);
-      if (!rows.length) return emptyResponse(`No aircraft registered to an owner matching "${args.name}". Names are UPPERCASE as filed; try a shorter fragment.`, { ...status });
+      const period = status.sourceLastModified || "Registry date unavailable";
+      const coverage = { ...status, period, unit: "aircraft", returnedCount: rows.length, moreAvailable: rows.length < total, sourceFailed: status.stale };
+      const freshness = status.stale ? " (cached registry, refresh unavailable)" : "";
+      if (!rows.length) return emptyResponse(`No aircraft registered to an owner matching "${args.name}". Names are UPPERCASE as filed; try a shorter fragment. Registry date: ${period}${freshness}.`, coverage);
       return listResponse(
-        `${total.toLocaleString()} aircraft registered to owner(s) matching "${args.name}", showing ${rows.length}`,
-        { items: rows.map(brief), total, meta: { ...status } },
+        `${total.toLocaleString()} aircraft registered to owner(s) matching "${args.name}", showing ${rows.length} (registry date: ${period})${freshness}`,
+        { items: rows.map(brief), total, meta: coverage },
       );
     },
   },

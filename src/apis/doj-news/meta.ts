@@ -10,11 +10,11 @@ export default {
   displayName: "DOJ News",
   category: "Justice",
   description:
-    "Department of Justice press releases (262K+) and blog entries (3,200+). Search by title keyword, date, and DOJ component. Covers enforcement actions, indictments, settlements, policy announcements across all DOJ divisions including FBI, DEA, ATF, USAO, and Civil Rights.",
+    "Department of Justice press releases (262K+) and blog entries (3,200+). Filter press releases by title keyword or publication date. Results can include DOJ component labels. Covers enforcement actions, indictments, settlements, policy announcements across all DOJ divisions including FBI, DEA, ATF, USAO, and Civil Rights.",
   workflow:
     "doj_press_releases to search/browse press releases → doj_press_release_detail for full text → doj_blog_entries to search blog posts → doj_blog_detail for full text.",
   tips:
-    "Sort: 'date' or 'created'. Direction: 'DESC' (newest first), 'ASC' (oldest). Max 50 results per page. Filter by title keyword: title='cybercrime'. Date is a Unix timestamp in the response — the tool auto-converts to readable dates. Components include: FBI, DEA, ATF, Civil Rights Division, Antitrust Division, USAO (U.S. Attorneys). Topics include: Drug Trafficking, Cybercrime, National Security, Civil Rights, Financial Fraud, Public Corruption.",
+    "Sort: 'date' or 'created'. Direction: 'DESC' (newest first), 'ASC' (oldest). Max 50 results per page. Filter by title keyword: title='cybercrime'. Send the press-release date filter as a Unix timestamp in seconds. Results display readable dates. Components include: FBI, DEA, ATF, Civil Rights Division, Antitrust Division, USAO (U.S. Attorneys). Topics include: Drug Trafficking, Cybercrime, National Security, Civil Rights, Financial Fraud, Public Corruption.",
   domains: ["justice"],
   crossRef: [
     { question: "legislation", route: "doj_press_releases (enforcement outcomes of legislation)" },

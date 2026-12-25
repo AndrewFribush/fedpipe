@@ -64,8 +64,12 @@ export interface CurrentConditions {
   observedAt: string;
   /** Most recent planetary Kp (0–9). */
   kpNow: number | null;
-  /** Peak planetary Kp over the last 24h. */
+  /** Peak observed Kp in the 24 hours ending at kpWindowEnd. */
   kpMax24h: number | null;
+  kpWindowStart?: string;
+  kpWindowEnd?: string;
+  kpWindowObservations?: number;
+  recentKpTruncated?: boolean;
   /** NOAA G-scale (geomagnetic storm), e.g. "0 (none)".."5 (extreme)". */
   gScale: string;
   /** NOAA S-scale (solar radiation storm). */
@@ -89,8 +93,10 @@ export const AP_STORM_SCALE = {
 
 // ─── Helpers ─────────────────────────────────────────────────────────
 
-const clean = (v: unknown): number | null =>
-  v == null || v === -1 || v === "-1" || Number(v) < 0 ? null : Number(v);
+function clean(value: unknown): number | null {
+  const number = typeof value === "number" || (typeof value === "string" && value.trim()) ? Number(value) : NaN;
+  return Number.isFinite(number) && number >= 0 ? number : null;
+}
 
 /** Normalize a YYYY / YYYY-MM bound for month-string comparison. */
 function normMonth(v: string, isEnd: boolean): string {
@@ -154,6 +160,14 @@ export async function getSolarCycle(
   return out;
 }
 
+export interface GeomagneticOptions {
+  start?: string;
+  end?: string;
+  index?: "Ap" | "Kp";
+  frequency?: "daily" | "monthly";
+  minValue?: number;
+}
+
 /**
  * Geomagnetic index over time — Ap (daily) or Kp (3-hourly).
  * Source: GFZ Potsdam IAGA archive (since 1932).
@@ -164,34 +178,37 @@ export async function getSolarCycle(
  *
  * Defaults to the last 12 months when no range is given.
  */
-export async function getGeomagnetic(
-  opts: {
-    start?: string;
-    end?: string;
-    index?: "Ap" | "Kp";
-    frequency?: "daily" | "monthly";
-    minValue?: number;
-  } = {},
-): Promise<{ points: GeomagneticPoint[]; index: string; frequency: string }> {
+export async function getGeomagnetic(opts: GeomagneticOptions = {}): Promise<{ points: GeomagneticPoint[]; index: string; frequency: string }> {
+  const { points, index, frequency } = await getGeomagneticCoverage(opts);
+  return { points, index, frequency };
+}
+
+/** Return the observations and coverage before applying a threshold. */
+export async function getGeomagneticCoverage(opts: GeomagneticOptions = {}) {
   const index = opts.index === "Kp" ? "Kp" : "Ap";
   const start = toISO(opts.start ?? yearsAgo(1), false);
   const end = toISO(opts.end ?? new Date().toISOString().slice(0, 10), true);
 
   const raw = await gfz.get<Record<string, unknown>>("/app/json/", { start, end, index });
-  const times = (raw.datetime as string[]) ?? [];
-  const vals = (raw[index] as unknown[]) ?? [];
+  const times = raw?.datetime;
+  const values = raw?.[index];
+  if (!Array.isArray(times) || !Array.isArray(values) || times.length !== values.length ||
+      times.some(time => typeof time !== "string" || !Number.isFinite(Date.parse(time)))) {
+    throw new Error("GFZ returned an invalid geomagnetic observation series.");
+  }
 
-  let points: GeomagneticPoint[] = times.map((t, i) => ({ time: t, value: clean(vals[i]) }));
+  let points: GeomagneticPoint[] = times.map((time, i) => ({ time, value: clean(values[i]) }));
+  const missingObservations = points.filter(point => point.value === null).length;
 
   let frequency = index === "Kp" ? "3-hourly" : "daily";
   if (index === "Ap" && opts.frequency === "monthly") {
     points = toMonthlyMean(points);
     frequency = "monthly";
   }
-  if (opts.minValue != null) {
-    points = points.filter(p => p.value != null && p.value >= opts.minValue!);
-  }
-  return { points, index, frequency };
+  const usableObservations = points.filter(point => point.value !== null).length;
+  const minValue = opts.minValue;
+  if (minValue != null) points = points.filter(p => p.value !== null && p.value >= minValue);
+  return { points, index, frequency, start, end, missingObservations, usableObservations };
 }
 
 /** Aggregate daily points to monthly means (YYYY-MM). */
@@ -212,33 +229,76 @@ function toMonthlyMean(points: GeomagneticPoint[]): GeomagneticPoint[] {
     }));
 }
 
+function kpUtc(value: unknown): number {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(value)) return NaN;
+  const stamp = value.replace(" ", "T");
+  return Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(stamp) ? stamp : `${stamp}Z`);
+}
+
+function scaleBand(reading: { Scale?: unknown; Text?: unknown } | undefined): string {
+  const level = clean(reading?.Scale);
+  if (level === null || !Number.isInteger(level) || level > 5) return "unavailable";
+  const label = typeof reading?.Text === "string" ? reading.Text.trim() : "";
+  return label ? `${level} (${label})` : String(level);
+}
+
 /**
- * Current space-weather conditions — latest planetary Kp, 24h peak Kp, and
- * the current NOAA G/S/R storm scales. Source: NOAA SWPC (updated hourly).
+ * Current conditions include the latest planetary Kp, the 24-hour Kp peak
+ * ending at the latest observation, and the current NOAA G/S/R storm scales. Source: NOAA SWPC (updated hourly).
  */
 export async function getCurrentConditions(): Promise<CurrentConditions> {
-  const [kp, scales] = await Promise.all([
-    swpc.get<Array<Record<string, unknown>>>("/products/noaa-planetary-k-index.json"),
-    swpc.get<Record<string, Record<string, any>>>("/products/noaa-scales.json"),
+  const [kp, scaleText] = await Promise.all([
+    swpc.get<Array<Record<string, unknown> | unknown[]>>("/products/noaa-planetary-k-index.json"),
+    // An empty scales object means no levels were available. Validate this
+    // endpoint locally because the shared JSON client rejects empty objects.
+    swpc.getText("/products/noaa-scales.json"),
   ]);
 
-  const recent: GeomagneticPoint[] = kp.map(row => ({
-    time: String(row.time_tag),
-    value: clean(row.Kp),
-  }));
-  const last24 = recent.slice(-8).map(p => p.value).filter((v): v is number => v != null);
+  if (!Array.isArray(kp)) throw new Error("NOAA SWPC returned an invalid Kp response.");
+  let scales: Record<string, Record<string, any>>;
+  try {
+    scales = JSON.parse(scaleText);
+    if (!scales || typeof scales !== "object" || Array.isArray(scales) ||
+        (Object.keys(scales).length > 0 && !Object.keys(scales).some(key => /^-?\d+$/.test(key)))) {
+      throw new Error("Unexpected scales shape.");
+    }
+  } catch {
+    throw new Error("NOAA SWPC returned an invalid scales response.");
+  }
+  const header = Array.isArray(kp[0]) ? kp[0] : undefined;
+  const timeColumn = header?.indexOf("time_tag") ?? -1;
+  const kpColumn = header?.indexOf("Kp") ?? -1;
+  if (header && (timeColumn < 0 || kpColumn < 0)) throw new Error("NOAA SWPC returned an unrecognized Kp table.");
+
+  const points = new Map<number, GeomagneticPoint>();
+  for (const row of header ? kp.slice(1) : kp) {
+    const timeTag = Array.isArray(row) ? row[timeColumn] : row?.time_tag;
+    const timestamp = kpUtc(timeTag);
+    if (!Number.isFinite(timestamp)) continue;
+    const reading = clean(Array.isArray(row) ? row[kpColumn] : row?.Kp);
+    points.set(timestamp, { time: String(timeTag), value: reading !== null && reading <= 9 ? reading : null });
+  }
+  const ordered = [...points].sort(([a], [b]) => a - b);
+  const last = ordered.at(-1);
+  const start = last ? last[0] - 24 * 60 * 60 * 1000 : undefined;
+  const last24 = ordered.flatMap(([timestamp, point]) =>
+    start !== undefined && timestamp > start && point.value !== null ? [point.value] : []);
 
   const cur = scales["-1"] ?? {};
-  const band = (o: any) => `${o?.Scale ?? "0"} (${o?.Text ?? "none"})`;
-
+  const scaleTime = typeof cur.DateStamp === "string" && typeof cur.TimeStamp === "string"
+    ? `${cur.DateStamp} ${cur.TimeStamp}` : undefined;
   return {
-    observedAt: `${cur.DateStamp ?? ""} ${cur.TimeStamp ?? ""}`.trim() || (recent.at(-1)?.time ?? ""),
-    kpNow: recent.at(-1)?.value ?? null,
+    observedAt: scaleTime ?? last?.[1].time ?? "",
+    kpNow: last?.[1].value ?? null,
     kpMax24h: last24.length ? Math.max(...last24) : null,
-    gScale: band(cur.G),
-    solarRadiation: band(cur.S),
-    radioBlackout: band(cur.R),
-    recent: recent.slice(-16),
+    kpWindowStart: start === undefined ? undefined : new Date(start).toISOString(),
+    kpWindowEnd: last ? new Date(last[0]).toISOString() : undefined,
+    kpWindowObservations: last24.length,
+    gScale: scaleBand(cur.G),
+    solarRadiation: scaleBand(cur.S),
+    radioBlackout: scaleBand(cur.R),
+    recent: ordered.slice(-16).map(([, point]) => point),
+    recentKpTruncated: ordered.length > 16,
   };
 }
 

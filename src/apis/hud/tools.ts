@@ -23,17 +23,40 @@ function unwrapHud(raw: unknown): Record<string, any> {
   return (r as Record<string, any>) ?? {};
 }
 
-function fmrToRecord(area: Record<string, any>): Record<string, unknown> {
-  // Entity FMR nests rents under basicdata; state metro/county items carry them inline.
-  const basic = (area.basicdata ?? area) as Record<string, any>;
+function rentFields(basic: Record<string, any>) {
   return {
-    area_name: area.area_name ?? area.metro_name ?? area.county_name ?? "Unknown area",
-    year: area.year ?? null,
     efficiency: basic.Efficiency ?? basic.efficiency ?? basic.rent_eff ?? null,
     oneBedroom: basic["One-Bedroom"] ?? basic.one_bedroom ?? basic.rent_1br ?? null,
     twoBedroom: basic["Two-Bedroom"] ?? basic.two_bedroom ?? basic.rent_2br ?? null,
     threeBedroom: basic["Three-Bedroom"] ?? basic.three_bedroom ?? basic.rent_3br ?? null,
     fourBedroom: basic["Four-Bedroom"] ?? basic.four_bedroom ?? basic.rent_4br ?? null,
+  };
+}
+
+function fmrToRecord(area: Record<string, any>, fallbackYear?: number | string, entityId?: string) {
+  if (!area || typeof area !== "object" || Array.isArray(area)) throw new Error("HUD returned an invalid rent record.");
+  const smallArea = Array.isArray(area.basicdata);
+  const metroRents = smallArea ? area.basicdata.find((row: Record<string, unknown>) => row?.zip_code === "MSA level") : undefined;
+  const basic = smallArea ? metroRents ?? {} : area.basicdata ?? area;
+  const year = area.year || basic.year || fallbackYear;
+  const record = {
+    area_name: area.area_name || area.name || area.town_name || area.metro_name || area.county_name || entityId,
+    entity_id: area.code || area.fips_code || entityId,
+    town_name: area.town_name || undefined,
+    county_name: area.county_name || undefined,
+    metro_name: area.metro_name || undefined,
+    fips_code: area.fips_code || undefined,
+    code: area.code || undefined,
+    year,
+    ...rentFields(basic),
+  };
+  if (!smallArea) return record;
+  return {
+    ...record,
+    rents: area.basicdata.map((row: Record<string, unknown>) => {
+      if (!row || typeof row.zip_code !== "string") throw new Error("HUD returned a Small Area rent without a ZIP or MSA designation.");
+      return { zip_code: row.zip_code, year: row.year ?? year, ...rentFields(row) };
+    }),
   };
 }
 
@@ -53,12 +76,12 @@ export const tools: Tool<any, any>[] = [
   {
     name: "hud_fair_market_rents",
     description:
-      "Get HUD Fair Market Rents (FMR) for a county, metro area, or entire state. Shows monthly rent by bedroom count (efficiency through 4-bedroom). FMR determines Section 8 voucher amounts.",
+      "Get HUD Fair Market Rents (FMR) for a county, metro area, or entire state. Shows monthly rent in US dollars by bedroom count (efficiency through 4-bedroom), with ZIP-level rents where HUD supplies them. FMR determines Section 8 voucher amounts.",
     annotations: { title: "HUD: Fair Market Rents", readOnlyHint: true },
     parameters: z.object({
       state: z.string().max(2).optional().describe("Two-letter state code for state-wide FMR data (e.g. CA, TX)"),
       entity_id: z.string().optional().describe("County FIPS or CBSA code for specific area FMR (get from hud_list_counties)"),
-      year: z.number().optional().describe("Fiscal year (e.g. 2024). Defaults to current year."),
+      year: z.number().optional().describe("Fiscal year (e.g. 2024). Omit to use the HUD API default."),
     }),
     execute: async (args) => {
       let raw: unknown;
@@ -71,17 +94,25 @@ export const tools: Tool<any, any>[] = [
       }
 
       const payload = unwrapHud(raw);
-      // State FMR returns metroareas[] + counties[] — list them.
+      const year = payload.year || args.year;
+      const coverage = { state: args.state, entityId: args.entity_id, unit: "USD per month", sourceFailed: false };
       if (Array.isArray(payload.metroareas) || Array.isArray(payload.counties)) {
         const areas = [...(payload.metroareas ?? []), ...(payload.counties ?? [])];
-        const items = areas.map(fmrToRecord);
+        const items = areas.map(area => fmrToRecord(area, year));
         return listResponse(
-          `Fair Market Rents: ${items.length} area(s)${args.state ? ` in ${args.state.toUpperCase()}` : ""} (FY${payload.year ?? args.year ?? "?"})`,
-          { items, total: items.length },
+          `Fair Market Rents (USD per month): showing ${Math.min(items.length, 1_000)} of ${items.length} area(s) ${args.state ? `in ${args.state.toUpperCase()} ` : ""}(FY ${year ?? "unreported"})`,
+          { items, total: items.length, maxItems: 1_000, meta: { ...coverage, fiscalYear: year } },
         );
       }
-      const record = fmrToRecord(payload);
-      return recordResponse(`Fair Market Rents — ${record.area_name}`, record);
+      if (!args.entity_id || (!payload.basicdata && Object.values(rentFields(payload)).every(value => value === null))) {
+        throw new Error("HUD returned an invalid Fair Market Rent response.");
+      }
+      const record = fmrToRecord(payload, year, args.entity_id);
+      return recordResponse(
+        `Fair Market Rents for ${record.area_name} (USD per month, FY ${record.year ?? "unreported"})`,
+        record,
+        { ...coverage, fiscalYear: record.year },
+      );
     },
   },
   {

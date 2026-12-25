@@ -32,7 +32,7 @@ export default {
     "Leading Causes of Death": "https://data.cdc.gov/d/bi63-dtpu",
     "Life Expectancy": "https://data.cdc.gov/d/w9j2-ggv5",
     "PLACES County Data": "https://data.cdc.gov/d/swc5-untb",
-    "PLACES City Data": "https://data.cdc.gov/d/dxpw-cm5u",
+    "500 Cities Data (2019 release)": "https://data.cdc.gov/d/dxpw-cm5u",
   },
 },
 } satisfies ModuleMeta;

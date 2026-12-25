@@ -13,6 +13,35 @@ import {
 import { tableResponse, listResponse, recordResponse, emptyResponse } from "../../shared/response.js";
 import { describeEnum, describeKeys } from "../../shared/enum-utils.js";
 
+const windowParameters = {
+  rows: z.number().int().min(1).max(1000).default(100).describe("Maximum rows in this window (default 100)"),
+  offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER - 1001).default(0)
+    .describe("Number of rows to skip. Use nextOffset from the previous response."),
+};
+
+function envirofactsWindow(
+  label: string,
+  data: Record<string, unknown>[],
+  limit: number,
+  offset: number,
+  coverage: { period: string; unit: string },
+) {
+  const moreAvailable = data.length > limit;
+  const returnedCount = Math.min(data.length, limit);
+  const meta = {
+    ...coverage, sourceFailed: false, offset, limit, moreAvailable, returnedCount,
+    nextOffset: moreAvailable ? offset + returnedCount : undefined,
+  };
+  if (!data.length) return emptyResponse(`No ${label} rows at offset ${offset}.`, meta);
+  const end = offset + returnedCount;
+  const result = JSON.parse(tableResponse(
+    `${label}: showing rows ${offset + 1}–${end}${moreAvailable ? ", with more rows available" : ""}`,
+    { rows: data, maxRows: limit, meta },
+  ));
+  result.data.total = offset === 0 && !moreAvailable ? data.length : null;
+  return JSON.stringify(result);
+}
+
 export const tools: Tool<any, any>[] = [
   {
     name: "epa_facilities",
@@ -56,10 +85,12 @@ export const tools: Tool<any, any>[] = [
     }),
     execute: async ({ registry_id }) => {
       const data = await getFacilityDetail(registry_id);
-      if (!data?.Results || data.Results.Error) return emptyResponse(`No detail found for registry ID ${registry_id}.`);
+      const meta = { sourceFailed: false, unit: "facility compliance report", period: "See dates in EPA report" };
+      if (data.notFound) return emptyResponse(`No detail found for registry ID ${registry_id}.`, meta);
       return recordResponse(
         `EPA DFR: facility ${registry_id}`,
         data.Results,
+        meta,
       );
     },
   },
@@ -98,15 +129,13 @@ export const tools: Tool<any, any>[] = [
     parameters: z.object({
       state: z.string().describe("Two-letter state code: 'CA', 'TX', 'NY'"),
       county: z.string().optional().describe("County to filter by — name ('LOS ANGELES', 'HARRIS') or FIPS code ('22095' or '095'). FIPS is more reliable for names with a period (e.g. 'ST. JOHN THE BAPTIST')."),
-      rows: z.number().int().max(1000).optional().describe("Max results (default 100)"),
+      ...windowParameters,
     }),
-    execute: async ({ state, county, rows }) => {
-      const data = await getToxicReleases({ state, county, rows });
-      if (!Array.isArray(data) || !data.length) return emptyResponse(`No TRI data found for ${state}.`);
-      return tableResponse(
-        `EPA TRI: ${data.length} facility records for ${state}`,
-        { rows: data },
-      );
+    execute: async ({ state, county, rows, offset }) => {
+      const data = await getToxicReleases({ state, county, offset, rows: rows + 1 });
+      return envirofactsWindow(`EPA TRI facility records for ${state}`, data, rows, offset, {
+        period: "TRI facility inventory as served", unit: "facility records",
+      });
     },
   },
 
@@ -120,15 +149,13 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "EPA: Greenhouse Gas Emissions", readOnlyHint: true },
     parameters: z.object({
       state: z.string().describe("Two-letter state code: 'CA', 'TX', 'NY'"),
-      rows: z.number().int().max(1000).optional().describe("Max results (default 100)"),
+      ...windowParameters,
     }),
-    execute: async ({ state, rows }) => {
-      const data = await getGreenhouseGasEmissions({ state, rows });
-      if (!Array.isArray(data) || !data.length) return emptyResponse(`No GHG data found for ${state}.`);
-      return tableResponse(
-        `EPA GHG: ${data.length} emitter records for ${state}`,
-        { rows: data },
-      );
+    execute: async ({ state, rows, offset }) => {
+      const data = await getGreenhouseGasEmissions({ state, offset, rows: rows + 1 });
+      return envirofactsWindow(`EPA greenhouse gas records for ${state}`, data, rows, offset, {
+        period: "All available reporting years, see row year", unit: "metric tons of CO2 equivalent",
+      });
     },
   },
 
@@ -142,15 +169,13 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "EPA: Drinking Water Systems", readOnlyHint: true },
     parameters: z.object({
       state: z.string().describe("Two-letter state code: 'CA', 'TX', 'NY'"),
-      rows: z.number().int().max(1000).optional().describe("Max results (default 100)"),
+      ...windowParameters,
     }),
-    execute: async ({ state, rows }) => {
-      const data = await getDrinkingWaterSystems({ state, rows });
-      if (!Array.isArray(data) || !data.length) return emptyResponse(`No SDWIS data found for ${state}.`);
-      return tableResponse(
-        `EPA SDWIS: ${data.length} water systems for ${state}`,
-        { rows: data },
-      );
+    execute: async ({ state, rows, offset }) => {
+      const data = await getDrinkingWaterSystems({ state, offset, rows: rows + 1 });
+      return envirofactsWindow(`EPA drinking water systems for ${state}`, data, rows, offset, {
+        period: "SDWIS inventory as served", unit: "public water systems",
+      });
     },
   },
 
@@ -188,15 +213,13 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "EPA: Superfund Sites", readOnlyHint: true },
     parameters: z.object({
       state: z.string().describe("Two-letter state code: 'NJ', 'CA', 'TX'"),
-      rows: z.number().int().max(1000).optional().describe("Max results (default 100)"),
+      ...windowParameters,
     }),
-    execute: async ({ state, rows }) => {
-      const data = await getSuperfundSites({ state, rows });
-      if (!Array.isArray(data) || !data.length) return emptyResponse(`No Superfund sites found for ${state}.`);
-      return tableResponse(
-        `EPA Superfund: ${data.length} sites for ${state}`,
-        { rows: data },
-      );
+    execute: async ({ state, rows, offset }) => {
+      const data = await getSuperfundSites({ state, offset, rows: rows + 1 });
+      return envirofactsWindow(`EPA Superfund sites for ${state}`, data, rows, offset, {
+        period: "SEMS site inventory as served", unit: "sites",
+      });
     },
   },
 

@@ -66,6 +66,8 @@ export interface PaymentQueryResult {
   count: number;
   schema: Record<string, unknown>;
   query: Record<string, unknown>;
+  dataset?: { programYear: string; paymentType: PaymentType };
+  coveragePeriod?: string;
 }
 
 /** Grouped Payment. */
@@ -80,23 +82,23 @@ export interface GroupedPayment {
 
 // ─── Dataset Discovery ───────────────────────────────────────────────
 // Auto-discovers dataset IDs from the CMS metastore instead of hardcoding.
-// Cached after first call — only one network request per session.
+// The shared client caches catalog requests for the configured TTL.
 
 interface DatasetEntry {
   identifier: string;
   title: string;
+  temporal?: string;
   distribution?: Array<{ identifier: string }>;
 }
 
-let _datasetCache: DatasetEntry[] | null = null;
+export type PaymentType = "general" | "research" | "ownership";
 
 async function getDatasets(): Promise<DatasetEntry[]> {
-  if (_datasetCache) return _datasetCache;
   const data = await api.get<DatasetEntry[]>("/metastore/schemas/dataset/items", {
     "show-reference-ids": "true",
   });
-  _datasetCache = Array.isArray(data) ? data : [];
-  return _datasetCache;
+  if (!Array.isArray(data)) throw new Error("CMS returned an invalid Open Payments catalog.");
+  return data;
 }
 
 function findDataset(datasets: DatasetEntry[], pattern: RegExp): string | null {
@@ -105,33 +107,33 @@ function findDataset(datasets: DatasetEntry[], pattern: RegExp): string | null {
   return match?.distribution?.[0]?.identifier ?? match?.identifier ?? null;
 }
 
-/**
- * Find the distribution ID for a given payment type and year.
- * Auto-discovers from the metastore — always gets the latest available data.
- * Returns the distribution ID (needed for /datastore/query/), not the dataset ID.
- */
-export async function resolveDatasetId(type: "general" | "research" | "ownership", year?: string): Promise<string> {
+async function selectPaymentDataset(paymentType: PaymentType, year?: string) {
   const datasets = await getDatasets();
-
-  // If specific year requested, look for it
-  if (year) {
-    const pattern = new RegExp(`^${year}\\s+${type === "general" ? "General" : type === "research" ? "Research" : "Ownership"}\\s+Payment\\s+Data`, "i");
-    const id = findDataset(datasets, pattern);
-    if (id) return id;
+  const titlePattern = /^(\d{4})\s+(general|research|ownership)\s+payment\s+data$/i;
+  const matches = datasets.flatMap(entry => {
+    const match = titlePattern.exec(entry?.title);
+    if (!match || match[2].toLowerCase() !== paymentType || (year !== undefined && match[1] !== year)) return [];
+    const id = entry.distribution?.[0]?.identifier ?? entry.identifier;
+    return id ? [{ id, programYear: match[1], paymentType }] : [];
+  });
+  matches.sort((a, b) => b.programYear.localeCompare(a.programYear));
+  if (!matches.length) {
+    throw new Error(`CMS Open Payments catalog has no ${paymentType} payment dataset${year === undefined ? "" : ` for ${year}`}.`);
   }
+  return matches[0];
+}
 
-  // Otherwise find the latest year available
-  const typeLabel = type === "general" ? "General" : type === "research" ? "Research" : "Ownership";
-  const matching = datasets
-    .filter(d => new RegExp(`^\\d{4}\\s+${typeLabel}\\s+Payment\\s+Data$`, "i").test(d.title))
-    .sort((a, b) => b.title.localeCompare(a.title)); // Sort descending by year
+/** Resolve the requested program year and payment type, or the latest year of that type. */
+export async function resolveDatasetId(type: PaymentType, year?: string): Promise<string> {
+  return (await selectPaymentDataset(type, year)).id;
+}
 
-  if (matching.length > 0) {
-    return matching[0].distribution?.[0]?.identifier ?? matching[0].identifier;
+function withDataset(response: PaymentQueryResult, dataset: { programYear: string; paymentType: PaymentType }): PaymentQueryResult {
+  if (!Array.isArray(response?.results) || response.results.some(row => !row || typeof row !== "object" || Array.isArray(row)) ||
+      (response.count !== undefined && (!Number.isSafeInteger(response.count) || response.count < response.results.length))) {
+    throw new Error("CMS returned an invalid Open Payments query response.");
   }
-
-  // Hardcoded fallback for 2024 general data
-  return "9323b84e-cda3-5f6b-a501-b76926c7c035";
+  return { ...response, dataset: { programYear: dataset.programYear, paymentType: dataset.paymentType } };
 }
 
 async function resolveSummaryDatasetId(pattern: RegExp, fallback: string): Promise<string> {
@@ -184,50 +186,45 @@ const DRUG_COLS = [
   "name_of_drug_or_biological_or_device_or_medical_supply_2",
 ] as const;
 
-/** Nested OR condition group matching a product name across both drug columns. */
 type Condition = { property: string; value: string; operator: string };
 type ConditionGroup = { groupOperator: "or"; conditions: Condition[] };
-function productGroup(product: string): ConditionGroup {
-  return {
-    groupOperator: "or",
-    conditions: DRUG_COLS.map(property => ({ property, value: `%${product}%`, operator: "LIKE" })),
-  };
+
+function substringCondition(property: string, value: string): Condition {
+  // CMS supports a literal contains operator. Preserve the equivalent LIKE
+  // query for ordinary text, where there are no pattern characters to escape.
+  return /[%_\\]/.test(value)
+    ? { property, value, operator: "contains" }
+    : { property, value: `%${value}%`, operator: "LIKE" };
 }
 
-/** Build GET-style condition params (conditions[0][property]=...) */
+/** Encode the same conditions for the GET and POST datastore endpoints. */
 function buildGetConditions(opts: FilterOpts, params: Record<string, string | number | undefined>): void {
-  let i = 0;
-  const add = (property: string, value: string, operator: string) => {
-    params[`conditions[${i}][property]`] = property;
-    params[`conditions[${i}][value]`] = value;
-    params[`conditions[${i}][operator]`] = operator;
-    i++;
+  const add = (prefix: string, condition: Condition) => {
+    params[`${prefix}[property]`] = condition.property;
+    params[`${prefix}[value]`] = condition.value;
+    params[`${prefix}[operator]`] = condition.operator;
   };
-  if (opts.company) add("submitting_applicable_manufacturer_or_applicable_gpo_name", `%${opts.company}%`, "LIKE");
-  if (opts.doctor) add("covered_recipient_last_name", opts.doctor.toUpperCase(), "=");
-  if (opts.state) add("recipient_state", opts.state.toUpperCase(), "=");
-  if (opts.specialty) add("covered_recipient_specialty_1", `%${opts.specialty}%`, "LIKE");
-  if (opts.product) {
-    // Top-level conditions are ANDed, so this OR group means "(product in col 1
-    // OR col 2) AND <other filters>".
-    params[`conditions[${i}][groupOperator]`] = "or";
-    DRUG_COLS.forEach((property, j) => {
-      params[`conditions[${i}][conditions][${j}][property]`] = property;
-      params[`conditions[${i}][conditions][${j}][value]`] = `%${opts.product}%`;
-      params[`conditions[${i}][conditions][${j}][operator]`] = "LIKE";
-    });
-    i++;
-  }
+  buildPostConditions(opts).forEach((condition, i) => {
+    const prefix = `conditions[${i}]`;
+    if ("groupOperator" in condition) {
+      params[`${prefix}[groupOperator]`] = condition.groupOperator;
+      condition.conditions.forEach((item, j) => add(`${prefix}[conditions][${j}]`, item));
+    } else {
+      add(prefix, condition);
+    }
+  });
 }
 
-/** Build POST-style condition array for JSON body */
 function buildPostConditions(opts: FilterOpts): Array<Condition | ConditionGroup> {
   const conditions: Array<Condition | ConditionGroup> = [];
-  if (opts.company) conditions.push({ property: "submitting_applicable_manufacturer_or_applicable_gpo_name", value: `%${opts.company}%`, operator: "LIKE" });
+  if (opts.company) conditions.push(substringCondition("submitting_applicable_manufacturer_or_applicable_gpo_name", opts.company));
   if (opts.doctor) conditions.push({ property: "covered_recipient_last_name", value: opts.doctor.toUpperCase(), operator: "=" });
   if (opts.state) conditions.push({ property: "recipient_state", value: opts.state.toUpperCase(), operator: "=" });
-  if (opts.specialty) conditions.push({ property: "covered_recipient_specialty_1", value: `%${opts.specialty}%`, operator: "LIKE" });
-  if (opts.product) conditions.push(productGroup(opts.product));
+  if (opts.specialty) conditions.push(substringCondition("covered_recipient_specialty_1", opts.specialty));
+  if (opts.product) {
+    const product = opts.product;
+    conditions.push({ groupOperator: "or", conditions: DRUG_COLS.map(property => substringCondition(property, product)) });
+  }
   return conditions;
 }
 
@@ -250,7 +247,7 @@ export async function searchPayments(opts?: {
   limit?: number;
   offset?: number;
 }): Promise<PaymentQueryResult> {
-  const datasetId = await resolveDatasetId("general", opts?.year);
+  const dataset = await selectPaymentDataset("general", opts?.year);
 
   const params: Record<string, string | number | undefined> = {
     limit: opts?.limit ?? 20,
@@ -258,7 +255,7 @@ export async function searchPayments(opts?: {
   };
   buildGetConditions(opts ?? {}, params);
 
-  return api.get<PaymentQueryResult>(`/datastore/query/${datasetId}`, params);
+  return withDataset(await api.get<PaymentQueryResult>(`/datastore/query/${dataset.id}`, params), dataset);
 }
 
 /**
@@ -286,14 +283,17 @@ export async function getPaymentsByCompany(opts?: {
  */
 export async function getNationalTotals(opts?: {
   limit?: number;
+  offset?: number;
 }): Promise<PaymentQueryResult> {
-  const datasetId = await resolveSummaryDatasetId(
-    /national level payment total/i,
-    "d304da01-cf97-537f-9906-c2cdca4b6234",
-  );
-  return api.get<PaymentQueryResult>(`/datastore/query/${datasetId}`, {
+  const catalog = await getDatasets();
+  const dataset = catalog.find(entry => /^national level payment totals?(?: and averages for all years)?$/i.test(entry?.title));
+  const datasetId = dataset?.distribution?.[0]?.identifier ?? dataset?.identifier;
+  if (!datasetId) throw new Error("CMS Open Payments catalog has no national summary dataset.");
+  const data = await api.get<PaymentQueryResult>(`/datastore/query/${datasetId}`, {
     limit: opts?.limit ?? 20,
+    offset: opts?.offset,
   });
+  return { ...data, coveragePeriod: dataset?.temporal };
 }
 
 /**
@@ -326,13 +326,13 @@ export async function searchResearchPayments(opts?: {
   limit?: number;
   offset?: number;
 }): Promise<PaymentQueryResult> {
-  const datasetId = await resolveDatasetId("research", opts?.year);
+  const dataset = await selectPaymentDataset("research", opts?.year);
   const params: Record<string, string | number | undefined> = {
     limit: opts?.limit ?? 20,
     offset: opts?.offset,
   };
   buildGetConditions(opts ?? {}, params);
-  return api.get<PaymentQueryResult>(`/datastore/query/${datasetId}`, params);
+  return withDataset(await api.get<PaymentQueryResult>(`/datastore/query/${dataset.id}`, params), dataset);
 }
 
 /**
@@ -350,13 +350,13 @@ export async function searchOwnershipPayments(opts?: {
   limit?: number;
   offset?: number;
 }): Promise<PaymentQueryResult> {
-  const datasetId = await resolveDatasetId("ownership", opts?.year);
+  const dataset = await selectPaymentDataset("ownership", opts?.year);
   const params: Record<string, string | number | undefined> = {
     limit: opts?.limit ?? 20,
     offset: opts?.offset,
   };
   buildGetConditions(opts ?? {}, params);
-  return api.get<PaymentQueryResult>(`/datastore/query/${datasetId}`, params);
+  return withDataset(await api.get<PaymentQueryResult>(`/datastore/query/${dataset.id}`, params), dataset);
 }
 
 /**
@@ -519,20 +519,20 @@ export async function searchPaymentsAdvanced(opts: {
   limit?: number;
   offset?: number;
 }): Promise<PaymentQueryResult> {
-  const datasetId = await resolveDatasetId("general", opts.year);
+  const dataset = await selectPaymentDataset("general", opts.year);
   const body: Record<string, unknown> = {
     limit: opts.limit ?? 20,
     offset: opts.offset ?? 0,
     conditions: buildPostConditions(opts),
     sorts: opts.sortBy ? [{ property: opts.sortBy, order: opts.sortOrder ?? "desc" }] : [],
   };
-  return api.post<PaymentQueryResult>(`/datastore/query/${datasetId}`, body);
+  return withDataset(await api.post<PaymentQueryResult>(`/datastore/query/${dataset.id}`, body), dataset);
 }
 
 /**
- * Get total payments grouped by doctor — uses POST with aggregate SUM + grouping.
- * Returns each doctor's total payment amount across all their individual payments.
- * Sorted by total descending to find the highest-paid doctors.
+ * Rank CMS covered-recipient profiles by total matching general payments.
+ * Recipients without a profile ID are excluded. Each descriptive field is a
+ * representative value across the group's matching rows.
  */
 export async function getTopDoctorTotals(opts: {
   state?: string;
@@ -542,16 +542,21 @@ export async function getTopDoctorTotals(opts: {
   year?: string;
   limit?: number;
 }): Promise<PaymentQueryResult> {
-  const datasetId = await resolveDatasetId("general", opts?.year);
+  const dataset = await selectPaymentDataset("general", opts?.year);
+  const profileId = "covered_recipient_profile_id";
+  const labels = [
+    "covered_recipient_first_name",
+    "covered_recipient_last_name",
+    "covered_recipient_specialty_1",
+    "recipient_city",
+    "recipient_state",
+  ];
 
   const body: Record<string, unknown> = {
-    conditions: buildPostConditions(opts ?? {}),
+    conditions: [...buildPostConditions(opts ?? {}), { property: profileId, operator: "<>", value: "" }],
     properties: [
-      "covered_recipient_first_name",
-      "covered_recipient_last_name",
-      "covered_recipient_specialty_1",
-      "recipient_city",
-      "recipient_state",
+      profileId,
+      ...labels.map(label => ({ expression: { operator: "min", operands: [label] }, alias: label })),
       {
         expression: { operator: "sum", operands: ["total_amount_of_payment_usdollars"] },
         alias: "total_payments",
@@ -561,17 +566,16 @@ export async function getTopDoctorTotals(opts: {
         alias: "payment_count",
       },
     ],
-    groupings: [
-      "covered_recipient_first_name",
-      "covered_recipient_last_name",
-      "covered_recipient_specialty_1",
-      "recipient_city",
-      "recipient_state",
-    ],
-    sorts: [{ property: "total_payments", order: "desc" }],
+    groupings: [profileId],
+    sorts: [{ property: "total_payments", order: "desc" }, { property: profileId, order: "asc" }],
     limit: opts?.limit ?? 20,
     offset: 0,
   };
 
-  return api.post<PaymentQueryResult>(`/datastore/query/${datasetId}`, body);
+  const data = withDataset(await api.post<PaymentQueryResult>(`/datastore/query/${dataset.id}`, body), dataset);
+  const ids = data.results.map(row => row.covered_recipient_profile_id);
+  if (ids.some(id => id == null || !String(id).trim()) || new Set(ids.map(String)).size !== ids.length) {
+    throw new Error("CMS returned missing or duplicate profile IDs in a grouped payment response.");
+  }
+  return data;
 }
