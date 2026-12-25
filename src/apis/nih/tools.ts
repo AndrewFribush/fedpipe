@@ -10,6 +10,7 @@ import {
   getSpendingByCategory,
   getProjectsByAgency,
   NIH_AGENCIES,
+  NIH_DEFAULT_AGENCY_LIMIT,
   SPENDING_CATEGORIES,
   ACTIVITY_CODES,
   FUNDING_MECHANISMS,
@@ -165,31 +166,26 @@ export const tools: Tool<any, any>[] = [
   {
     name: "nih_spending_by_category",
     description:
-      "Get NIH project counts and estimated funding for a disease/research area across fiscal years.\n" +
-      "Uses RCDC spending categories with an agency-based fallback for more accurate counts.\n" +
-      "Common category IDs: 27=Cancer, 7=Alzheimer's, 41=Diabetes, 60=HIV/AIDS, 93=Opioids, " +
-      "30=Cardiovascular, 85=Mental Health, 38=COVID-19, 118=Stroke, 92=Obesity.\n" +
-      "Note: For the most reliable counts by disease area, also try nih_projects_by_agency with the relevant institute.",
+      "Get RePORTER project counts and award amounts by RCDC tag and fiscal year. Excludes subprojects. " +
+      "Shows reported USD and flags missing amounts or projects beyond RePORTER's retrieval window. " +
+      "Common category IDs: 27=Cancer, 7=Alzheimer's, 41=Diabetes, 60=HIV/AIDS, 93=Opioids.",
     annotations: { title: "NIH RePORTER: Spending by Category", readOnlyHint: true },
     parameters: z.object({
       category_id: z.number().int().describe("RCDC spending category ID: 27=Cancer, 7=Alzheimer's, 41=Diabetes, 60=HIV/AIDS, 93=Opioids"),
-      fiscal_years: z.array(z.number().int()).describe("Fiscal years to compare: [2020,2021,2022,2023,2024]"),
+      fiscal_years: z.array(z.number().int()).min(1).describe("Fiscal years to compare: [2020,2021,2022,2023,2024]"),
     }),
     execute: async (args) => {
       const data = await getSpendingByCategory(args.category_id, args.fiscal_years);
 
-      const yearRecords = Object.entries(data.years)
-        .sort(([a], [b]) => Number(a) - Number(b))
-        .reduce((acc, [year, info]) => {
-          acc[`FY${year}`] = { projects: info.projects, totalFunding: info.totalFunding, method: info.method };
-          return acc;
-        }, {} as Record<string, unknown>);
-
-      return recordResponse(
-        `NIH funding for "${data.category}" (RCDC #${args.category_id})`,
-        { category: data.category, categoryId: args.category_id, years: yearRecords },
-        { note: "Funding shown is sum of top-50 awards; actual totals are higher. Project counts via agency are more complete than RCDC tags." },
-      );
+      const years = Object.fromEntries(Object.entries(data.years).map(([year, info]) =>
+        [`FY${year}`, { ...info, omittedProjectCount: info.projects - info.sampledProjectCount }]));
+      const partial = Object.values(data.years).some(year => !year.complete);
+      return JSON.stringify({
+        summary: `NIH RePORTER RCDC-tagged awards for "${data.category}" (RCDC #${args.category_id})${partial ? ", partial funding coverage in one or more fiscal years" : ""}`,
+        dataType: "record",
+        record: { category: data.category, categoryId: args.category_id, years },
+        meta: { unit: "USD", excludesSubprojects: true, note: "Amounts sum the awards reported for RCDC-tagged projects in each fiscal year." },
+      });
     },
   },
 
@@ -197,12 +193,11 @@ export const tools: Tool<any, any>[] = [
     name: "nih_projects_by_agency",
     description:
       "Get project counts by NIH institute/center for a fiscal year.\n" +
-      "Shows which institutes fund the most research: NCI (cancer), NIAID (infectious diseases), etc.\n" +
-      "Useful for understanding NIH budget allocation across disease areas.",
+      `Ranks project counts across the supported NIH and other RePORTER funding agencies by default and shows the top ${NIH_DEFAULT_AGENCY_LIMIT}. Excludes subprojects.`,
     annotations: { title: "NIH RePORTER: Projects by Agency", readOnlyHint: true },
     parameters: z.object({
       fiscal_year: z.number().int().describe("Fiscal year: 2024"),
-      agencies: z.array(z.enum(keysEnum(NIH_AGENCIES))).optional().describe("Specific agency codes to check (default: top 25)"),
+      agencies: z.array(z.enum(keysEnum(NIH_AGENCIES))).optional().describe(`Specific agency codes to check. Omit to rank the full supported set and show the top ${NIH_DEFAULT_AGENCY_LIMIT}.`),
     }),
     execute: async (args) => {
       const data = await getProjectsByAgency(args.fiscal_year, args.agencies);
@@ -216,10 +211,10 @@ export const tools: Tool<any, any>[] = [
         name: d.name,
         projectCount: d.projectCount,
       }));
-      const total = data.reduce((sum, d) => sum + d.projectCount, 0);
+      const agenciesChecked = args.agencies ? [...new Set<string>(args.agencies)] : Object.keys(NIH_AGENCIES);
       return tableResponse(
-        `NIH projects by institute (FY${args.fiscal_year}): ${total.toLocaleString()} total`,
-        { rows, total: rows.length },
+        `RePORTER project counts by funding agency (FY${args.fiscal_year}): showing ${rows.length} of ${agenciesChecked.length} agencies checked`,
+        { rows, total: rows.length, meta: { fiscalYear: args.fiscal_year, agenciesChecked, omittedAgencies: agenciesChecked.length - rows.length, excludesSubprojects: true } },
       );
     },
   },

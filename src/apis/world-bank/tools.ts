@@ -4,8 +4,25 @@
 
 import { z } from "zod";
 import type { Tool } from "fastmcp";
-import { getIndicator, compareCountries, searchIndicators, listCountries, listTopics, getTopicIndicators, listSources, getSourceIndicators, listRegions, listIncomeLevels, listLendingTypes, POPULAR_INDICATORS, getIndicatorInfo, resolveCountry, resolveCountries, WB_AGGREGATES } from "./sdk.js";
+import { getIndicator, compareCountries, searchIndicatorMatches, listCountries, listTopics, getTopicIndicatorPage, listSources, getSourceIndicatorPage, listRegions, listIncomeLevels, listLendingTypes, POPULAR_INDICATORS, getIndicatorInfo, resolveCountry, resolveCountries, WB_AGGREGATES, type WBIndicatorValue, type WBPage, type WBIndicatorInfo } from "./sdk.js";
 import { timeseriesResponse, tableResponse, listResponse, recordResponse, emptyResponse } from "../../shared/response.js";
+
+function observationUnits(rows: WBIndicatorValue[]) {
+  const units = [...new Set(rows.map(row => row.unit || null))];
+  return { unit: units.length === 1 ? units[0] : undefined, perRow: units.length > 1 };
+}
+
+function indicatorPage(label: string, result: WBPage<WBIndicatorInfo>): string {
+  const { data, page, pages, total } = result;
+  const meta = { page, pages, returnedCount: data.length, omittedCount: total - data.length,
+    nextPage: page < pages ? page + 1 : undefined };
+  if (!data.length) return emptyResponse(`No indicators found for ${label}.`, { ...meta, total });
+  return listResponse(`${label}: showing ${data.length} of ${total} indicators (page ${page} of ${pages})`, {
+    items: data.map(i => ({ id: i.id, name: i.name, source: i.source?.value })),
+    total,
+    meta,
+  });
+}
 
 export const tools: Tool<any, any>[] = [
   {
@@ -21,20 +38,22 @@ export const tools: Tool<any, any>[] = [
       const now = new Date().getFullYear();
       const resolved = await resolveCountry(country ?? "US");
       if (!resolved) return emptyResponse(`Unknown country "${country}". Use wb_countries to search by name.`);
-      const result = await getIndicator(indicator, {
-        country: resolved.code,
-        dateRange: date_range ?? `${now - 10}:${now}`,
-      });
-      if (!result.data.length) return emptyResponse(`No data for indicator ${indicator} in ${resolved.name} (${resolved.code}).`);
+      const dateRange = date_range ?? `${now - 10}:${now}`;
+      const result = await getIndicator(indicator, { country: resolved.code, dateRange, allPages: true });
       const valid = result.data.filter(d => d.value !== null);
+      const { unit, perRow } = observationUnits(valid.length ? valid : result.data);
+      const meta = { indicator: result.data[0]?.indicator, country: result.data[0]?.country,
+        dateRange, unit, missingValues: result.total - valid.length };
+      if (!valid.length) return emptyResponse(`No reported values for indicator ${indicator} in ${resolved.name} for ${dateRange}.`, meta);
       return timeseriesResponse(
-        `${result.data[0]?.indicator?.value ?? indicator}: ${valid.length} data points for ${result.data[0]?.country?.value ?? country}`,
+        `${result.data[0]?.indicator?.value ?? indicator}: ${valid.length} data points for ${result.data[0]?.country?.value ?? resolved.name} for ${dateRange}${unit ? ` (${unit})` : ""}`,
         {
-          rows: valid.map(d => ({ year: d.date, value: d.value })),
+          rows: valid.map(d => ({ year: d.date, value: d.value, unit: d.unit || null })),
+          extraFields: perRow ? ["unit"] : undefined,
           dateKey: "year",
           valueKey: "value",
           total: result.total,
-          meta: { indicator: result.data[0]?.indicator, country: result.data[0]?.country },
+          meta,
         },
       );
     },
@@ -51,24 +70,28 @@ export const tools: Tool<any, any>[] = [
     }),
     execute: async ({ indicator, countries, date_range }) => {
       const now = new Date().getFullYear();
-      const { codes, unresolved } = await resolveCountries(countries.split(/[;,]/).map((c: string) => c.trim()).filter(Boolean));
+      const { codes, unresolved } = await resolveCountries(countries.split(";").map((c: string) => c.trim()).filter(Boolean));
       if (!codes.length) return emptyResponse(`None of "${countries}" could be resolved to a country code.`);
-      const result = await compareCountries(indicator, codes, {
-        dateRange: date_range ?? `${now - 5}:${now}`,
-      });
-      if (!result.data.length) return emptyResponse(`No data for ${indicator} across ${codes.join(";")}.`);
+      const dateRange = date_range ?? `${now - 5}:${now}`;
+      const result = await compareCountries(indicator, [...new Set(codes)], { dateRange });
+      const { unit, perRow } = observationUnits(result.data);
+      const meta = { dateRange, requestedCodes: codes, unresolved, observationCount: result.total, unit };
+      if (!result.data.length) return emptyResponse(`No data for ${indicator} across ${codes.join(";")} in ${dateRange}.`, meta);
 
       // Group by country
-      const byCountry: Record<string, { year: string; value: number | null }[]> = {};
+      const byCountry: Record<string, { year: string; value: number | null; unit?: string | null }[]> = {};
+      const covered = new Set<string>();
       for (const d of result.data) {
         const key = d.countryiso3code || d.country?.value || "?";
         if (!byCountry[key]) byCountry[key] = [];
-        byCountry[key].push({ year: d.date, value: d.value });
+        covered.add(d.country?.id);
+        byCountry[key].push({ year: d.date, value: d.value, ...(perRow ? { unit: d.unit || null } : {}) });
       }
 
       return recordResponse(
-        `${result.data[0]?.indicator?.value ?? indicator} comparison across ${Object.keys(byCountry).length} countries${unresolved.length ? ` (unresolved: ${unresolved.join(", ")})` : ""}`,
+        `${result.data[0]?.indicator?.value ?? indicator} comparison across ${Object.keys(byCountry).length} countries for ${dateRange}${unresolved.length ? ` (unresolved: ${unresolved.join(", ")})` : ""}`,
         { indicator: result.data[0]?.indicator, countries: byCountry, ...(unresolved.length ? { unresolved } : {}) },
+        { ...meta, noObservations: codes.filter(code => !covered.has(code)) },
       );
     },
   },
@@ -81,10 +104,10 @@ export const tools: Tool<any, any>[] = [
       "Examples: 'GDP per capita', 'health expenditure', 'life expectancy', 'CO2 emissions', 'female labor force'",
     annotations: { title: "World Bank: Search Indicators", readOnlyHint: true },
     parameters: z.object({
-      query: z.string().optional().describe("Keywords — all must appear in the indicator name"),
+      query: z.string().optional().describe("Each keyword must appear in the indicator name or definition"),
       indicator_id: z.string().optional().describe("Get metadata (definition, source, unit) for this indicator instead of searching"),
       source: z.union([z.string(), z.number()]).optional().describe("Restrict to one source database — 2 = WDI (see wb_sources for IDs)"),
-      limit: z.number().int().max(100).optional().describe("Max results (default 30)"),
+      limit: z.number().int().positive().max(100).optional().describe("Max results (default 30)"),
     }),
     execute: async ({ query, indicator_id, source, limit }) => {
       if (indicator_id) {
@@ -93,11 +116,11 @@ export const tools: Tool<any, any>[] = [
         return recordResponse(`${info.id}: ${info.name}`, { id: info.id, name: info.name, unit: info.unit, source: info.source?.value, organization: info.sourceOrganization, definition: info.sourceNote });
       }
       if (!query) throw new Error("wb_search: provide query or indicator_id");
-      const results = await searchIndicators(query, { limit: limit ?? 30, source });
+      const { data: results, total } = await searchIndicatorMatches(query, { limit: limit ?? 30, source });
       if (!results.length) return emptyResponse(`No indicators found for "${query}"${source ? ` in source ${source}` : ""}.`);
       return listResponse(
-        `${results.length} indicators matching "${query}"${source ? ` (source ${source})` : ""}`,
-        { items: results.map(i => ({ id: i.id, name: i.name, source: i.source?.value, unit: i.unit || undefined })) },
+        `Showing ${results.length} of ${total} indicators matching "${query}"${source ? ` (source ${source})` : ""}`,
+        { items: results.map(i => ({ id: i.id, name: i.name, source: i.source?.value, unit: i.unit || undefined })), total, meta: { omittedCount: total - results.length } },
       );
     },
   },
@@ -121,7 +144,7 @@ export const tools: Tool<any, any>[] = [
         countries = countries.filter(c => c.iso2Code === r?.code || c.name.toLowerCase().includes(q) || c.id.toLowerCase() === q);
       }
       if (region) countries = countries.filter(c => c.region?.value?.toLowerCase().includes(region.toLowerCase()));
-      if (income_level) countries = countries.filter(c => c.incomeLevel?.value?.toLowerCase().includes(income_level.toLowerCase()));
+      if (income_level) countries = countries.filter(c => c.incomeLevel?.id?.toLowerCase() === income_level.toLowerCase() || c.incomeLevel?.value?.toLowerCase().includes(income_level.toLowerCase()));
       if (!countries.length) return emptyResponse(`No countries match${query ? ` "${query}"` : ""}${region ? ` in region "${region}"` : ""}${income_level ? ` with income "${income_level}"` : ""}.`);
       return tableResponse(
         `${countries.length} countr${countries.length === 1 ? "y" : "ies"}${query ? ` matching "${query}"` : ""}`,
@@ -140,20 +163,14 @@ export const tools: Tool<any, any>[] = [
     name: "wb_topics",
     description:
       "Browse World Bank indicators by theme. With no topic_id, lists all 21 topics (Agriculture, Health, Climate Change, Education, etc.). " +
-      "With a topic_id, lists every indicator under that topic — the best way to discover indicators for a subject without keyword guessing.",
+      "With a topic_id, lists indicators under that topic in pages.",
     annotations: { title: "World Bank: Topics", readOnlyHint: true },
     parameters: z.object({
       topic_id: z.string().optional().describe("Topic ID to list its indicators (e.g. '8' = Health). Omit to list all topics."),
+      page: z.number().int().positive().optional().describe("Indicator page when topic_id is supplied (default 1)"),
     }),
-    execute: async ({ topic_id }) => {
-      if (topic_id) {
-        const indicators = await getTopicIndicators(topic_id);
-        if (!indicators.length) return emptyResponse(`No indicators found for topic ${topic_id}.`);
-        return listResponse(
-          `${indicators.length} indicators in topic ${topic_id}`,
-          { items: indicators.map(i => ({ id: i.id, name: i.name, source: i.source?.value })) },
-        );
-      }
+    execute: async ({ topic_id, page }) => {
+      if (topic_id) return indicatorPage(`Topic ${topic_id}`, await getTopicIndicatorPage(topic_id, page));
       const topics = await listTopics();
       return listResponse(
         `${topics.length} World Bank topics`,
@@ -166,20 +183,14 @@ export const tools: Tool<any, any>[] = [
     name: "wb_sources",
     description:
       "Browse World Bank data source databases. With no source_id, lists all ~70 sources (World Development Indicators, Doing Business, " +
-      "International Debt Statistics, etc.). With a source_id, lists every indicator in that database.",
+      "International Debt Statistics, etc.). With a source_id, lists indicators in that database in pages.",
     annotations: { title: "World Bank: Sources", readOnlyHint: true },
     parameters: z.object({
       source_id: z.string().optional().describe("Source ID to list its indicators (e.g. '2' = World Development Indicators). Omit to list all sources."),
+      page: z.number().int().positive().optional().describe("Indicator page when source_id is supplied (default 1)"),
     }),
-    execute: async ({ source_id }) => {
-      if (source_id) {
-        const indicators = await getSourceIndicators(source_id);
-        if (!indicators.length) return emptyResponse(`No indicators found for source ${source_id}.`);
-        return listResponse(
-          `${indicators.length} indicators in source ${source_id}`,
-          { items: indicators.map(i => ({ id: i.id, name: i.name, source: i.source?.value })) },
-        );
-      }
+    execute: async ({ source_id, page }) => {
+      if (source_id) return indicatorPage(`Source ${source_id}`, await getSourceIndicatorPage(source_id, page));
       const sources = await listSources();
       return listResponse(
         `${sources.length} World Bank data sources`,

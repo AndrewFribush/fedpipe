@@ -9,15 +9,15 @@ export default {
   name: "senate-lobbying",
   displayName: "Senate Lobbying Disclosures",
   category: "Financial",
-  description: "Lobbying filings, expenditures, activities, and campaign contributions — who is lobbying Congress, on what issues, and how much they're spending",
-  workflow: "lobbying_search to find filings by company/issue → lobbying_detail for specific bills lobbied → lobbying_contributions for campaign donations by lobbyists. For conflict-of-interest investigations: search by trade group AND individual companies to get total industry lobbying spend across 3+ years around a vote.",
+  description: "Lobbying filings, expenditures, activities, and LD-203 contribution disclosures. See who is lobbying Congress, on what issues, and how much they're spending",
+  workflow: "lobbying_search to find filings by company/issue → lobbying_detail for specific bills lobbied → lobbying_contributions for LD-203 disclosures, including FECA campaign contributions and other reportable payments. For conflict-of-interest investigations: search by trade group AND individual companies to get total industry lobbying spend across 3+ years around a vote.",
   tips:
     "Search by registrant_name (lobbying firm or self-filer like 'Pfizer'), client_name (who hired the lobbyist), or issue_code (TAX, HCR, DEF, etc.). Filing types: Q1-Q4 (quarterly), RN (new registration). Expenses are in dollars. No API key required. KEY TRADE GROUPS: 'American Bankers Association' (banking), 'PhRMA' or 'Pharmaceutical Research' (pharma), 'American Petroleum Institute' (oil/gas), 'National Association of Realtors' (real estate). Always search BOTH the trade group AND individual companies for a complete lobbying picture.",
   domains: ["legislation", "finance"],
   crossRef: [
     { question: "spending/budget", route: "lobbying_search (lobbying around appropriations)" },
     { question: "legislation", route: "lobbying_search, lobbying_detail (who lobbied on specific bills)" },
-    { question: "elections/campaign finance", route: "lobbying_contributions (campaign donations by lobbyists)" },
+    { question: "elections/campaign finance", route: "lobbying_contributions (LD-203 disclosure items, including FECA contributions)" },
     { question: "executive actions", route: "lobbying_search (lobbying around regulatory actions)" },
     { question: "drug investigation", route: "lobbying_search (registrant_name='PhRMA' or client_name=pharma companies)" },
     { question: "drug shortages", route: "lobbying_search (registrant_name='PhRMA', issue_code='HCR')" },

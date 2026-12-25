@@ -69,6 +69,7 @@ export interface LdaContributionItem {
 /** Lda Contribution. */
 export interface LdaContribution {
   filing_uuid: string;
+  filing_type?: string;
   filing_type_display: string;
   filing_year: number;
   filing_period_display: string;
@@ -174,21 +175,30 @@ export async function getFilingDetail(uuid: string): Promise<LdaFiling> {
   return api.get<LdaFiling>(`/filings/${uuid}/`);
 }
 
-/** Search lobbying contributions (campaign donations by lobbyists). */
+/** Search a page of LD-203 contribution disclosure filings. */
 export async function searchContributions(opts: {
   filing_year?: number;
   registrant_name?: string;
   lobbyist_name?: string;
   page_size?: number;
+  page?: number;
 }): Promise<LdaPaginated<LdaContribution>> {
   const params = qp({
-    page_size: opts.page_size || 20,
+    page_size: opts.page_size ?? 20,
     filing_year: opts.filing_year,
     registrant_name: opts.registrant_name,
     lobbyist_name: opts.lobbyist_name,
+    page: opts.page,
   });
 
-  return api.get<LdaPaginated<LdaContribution>>("/contributions/", params);
+  const result = await api.get<LdaPaginated<LdaContribution>>("/contributions/", params);
+  if (!Array.isArray(result.results) || !Number.isSafeInteger(result.count) || result.count < result.results.length ||
+      (!result.results.length && (result.count > 0 || result.next)) ||
+      result.results.some(filing => !filing?.filing_uuid ||
+        (!Array.isArray(filing.contribution_items) && !filing.no_contributions))) {
+    throw new Error("Senate LDA returned an incomplete or invalid LD-203 filings response.");
+  }
+  return result;
 }
 
 /** Search lobbying registrants (lobbying firms and organizations). */

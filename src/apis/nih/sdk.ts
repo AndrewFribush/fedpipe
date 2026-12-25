@@ -307,6 +307,8 @@ export async function searchProjects(opts: {
   newly_added_only?: boolean;
   include_fields?: string[];
   exclude_fields?: string[];
+  /** Reuse a RePORTER search without resending criteria. */
+  search_id?: string;
   offset?: number;
   limit?: number;
   sort_field?: string;
@@ -363,7 +365,7 @@ export async function searchProjects(opts: {
     };
   }
 
-  const body: Record<string, unknown> = { criteria };
+  const body: Record<string, unknown> = opts.search_id ? { search_id: opts.search_id } : { criteria };
   if (opts.offset !== undefined) body.offset = opts.offset;
   body.limit = opts.limit ?? 10;
   if (opts.sort_field) body.sort_field = opts.sort_field;
@@ -405,106 +407,97 @@ export async function searchPublications(opts: {
   return api.post<NihPublicationSearchResponse>("/publications/search", body);
 }
 
-/**
- * Get NIH funding for a disease area across fiscal years.
- * Uses both RCDC spending categories AND the mapped agency (when available)
- * for more accurate counts, since RCDC tags aren't always applied at project level.
- *
- * Example:
- *   const cancer = await getSpendingByCategory(27, [2020, 2021, 2022, 2023, 2024]);
- */
+export interface NihCategoryYear {
+  projects: number;
+  totalFunding: number | null;
+  method: string;
+  sampledProjectCount: number;
+  sampledFunding: number | null;
+  missingAwardCount: number;
+  complete: boolean;
+}
+
+function projectMatchCount(result: NihProjectSearchResponse, offset = 0, limit = 500): number {
+  const total = result.meta?.total;
+  if (total == null || !Number.isSafeInteger(total) || total < 0 || !Array.isArray(result.results) ||
+      result.results.length > Math.min(limit, Math.max(0, total - offset)) ||
+      (!result.results.length && offset < total)) {
+    throw new Error(`NIH RePORTER returned an incomplete project response at offset ${offset}.`);
+  }
+  return total;
+}
+
+// RePORTER documents offsets 0 through 14,999 and allows at most 500 rows per request.
+const REPORTER_PROJECT_WINDOW = 15_000;
+
+/** Sum reported RCDC-tagged awards per fiscal year, up to RePORTER's retrieval window. */
 export async function getSpendingByCategory(
   categoryId: number,
   fiscalYears: number[],
-): Promise<{ category: string; years: Record<number, { projects: number; totalFunding: number; method: string }> }> {
-  const categoryName = (SPENDING_CATEGORIES as Record<number, string>)[categoryId] ?? `Category ${categoryId}`;
+): Promise<{ category: string; years: Record<number, NihCategoryYear> }> {
+  const category = (SPENDING_CATEGORIES as Record<number, string>)[categoryId] ?? `Category ${categoryId}`;
+  const years: Record<number, NihCategoryYear> = {};
 
-  // Map common RCDC categories to their primary NIH institute for better counts
-  const categoryToAgency: Record<number, string> = {
-    27: "NCI",     // Cancer
-    7: "NIA",      // Alzheimer's (NIA is primary funder)
-    41: "NIDDK",   // Diabetes
-    60: "NIAID",   // HIV/AIDS (NIAID is primary funder)
-    85: "NIMH",    // Mental Health
-    93: "NIDA",    // Opioids (NIDA is primary funder)
-    30: "NHLBI",   // Cardiovascular
-    118: "NINDS",  // Stroke
-    78: "NIDDK",   // Kidney Disease
-    82: "NHLBI",   // Lung
-    47: "NIDA",    // Drug Abuse
-    120: "NIDA",   // Substance Abuse
-  };
-
-  const years: Record<number, { projects: number; totalFunding: number; method: string }> = {};
-  const agencyCode = categoryToAgency[categoryId];
-
-  for (const fy of fiscalYears) {
-    // Try RCDC category first
-    const rcdcRes = await searchProjects({
-      spending_categories: [categoryId],
-      fiscal_years: [fy],
-      limit: 50,
-      exclude_subprojects: true,
-      sort_field: "award_amount",
-      sort_order: "desc",
-    });
-    const rcdcCount = rcdcRes.meta.total ?? 0;
-
-    // Sum funding from returned projects as an estimate
-    let rcdcFunding = 0;
-    for (const p of rcdcRes.results ?? []) {
-      rcdcFunding += p.award_amount ?? 0;
-    }
-
-    // If there's a mapped agency, also get that count
-    if (agencyCode && rcdcCount < 500) {
-      const agencyRes = await searchProjects({
-        agencies: [agencyCode],
+  for (const fy of new Set(fiscalYears)) {
+    let offset = 0;
+    let total = 0;
+    let funding = 0;
+    let missingAwardCount = 0;
+    let searchId: string | undefined;
+    const seen = new Set<number>();
+    do {
+      const limit = Math.min(500, REPORTER_PROJECT_WINDOW - offset);
+      const result = await searchProjects({
+        spending_categories: [categoryId],
         fiscal_years: [fy],
-        limit: 50,
         exclude_subprojects: true,
+        search_id: searchId,
+        limit,
+        offset,
         sort_field: "award_amount",
         sort_order: "desc",
       });
-      const agencyCount = agencyRes.meta.total ?? 0;
-
-      let agencyFunding = 0;
-      for (const p of agencyRes.results ?? []) {
-        agencyFunding += p.award_amount ?? 0;
+      const matched = projectMatchCount(result, offset, limit);
+      if (offset && matched !== total) throw new Error(`NIH RePORTER project count changed while reading FY${fy}.`);
+      total = matched;
+      searchId ??= result.meta.search_id;
+      for (const project of result.results) {
+        if (!project || typeof project !== "object" || Array.isArray(project)) {
+          throw new Error(`NIH RePORTER returned an invalid project in FY${fy}.`);
+        }
+        if (project.appl_id != null) {
+          if (seen.has(project.appl_id)) throw new Error(`NIH RePORTER returned a duplicate award while reading FY${fy}.`);
+          seen.add(project.appl_id);
+        }
+        if (typeof project.award_amount === "number" && Number.isFinite(project.award_amount)) funding += project.award_amount;
+        else missingAwardCount++;
       }
+      offset += result.results.length;
+    } while (offset < Math.min(total, REPORTER_PROJECT_WINDOW));
 
-      // Use whichever has more projects (agency count is usually more complete)
-      if (agencyCount > rcdcCount) {
-        years[fy] = {
-          projects: agencyCount,
-          totalFunding: agencyFunding,
-          method: `${agencyCode} agency (${rcdcCount} via RCDC tag)`,
-        };
-        continue;
-      }
-    }
-
+    const complete = offset === total && missingAwardCount === 0;
     years[fy] = {
-      projects: rcdcCount,
-      totalFunding: rcdcFunding,
+      projects: total,
+      totalFunding: complete ? funding : null,
       method: "RCDC category tag",
+      sampledProjectCount: offset,
+      sampledFunding: offset === 0 || missingAwardCount < offset ? funding : null,
+      missingAwardCount,
+      complete,
     };
   }
 
-  return { category: categoryName, years };
+  return { category, years };
 }
 
-/**
- * Get project count by NIH agency/institute for a fiscal year.
- *
- * Example:
- *   const breakdown = await getProjectsByAgency(2024);
- */
+export const NIH_DEFAULT_AGENCY_LIMIT = 25;
+
+/** Rank supported funding agencies by project count for a fiscal year. */
 export async function getProjectsByAgency(
   fiscalYear: number,
   agencies?: string[],
 ): Promise<Array<{ agency: string; name: string; projectCount: number }>> {
-  const agencyList = agencies ?? Object.keys(NIH_AGENCIES).slice(0, 25); // Top 25 by default
+  const agencyList = agencies ? [...new Set(agencies)] : Object.keys(NIH_AGENCIES);
   const results: Array<{ agency: string; name: string; projectCount: number }> = [];
 
   for (const code of agencyList) {
@@ -517,12 +510,12 @@ export async function getProjectsByAgency(
     results.push({
       agency: code,
       name: (NIH_AGENCIES as Record<string, string>)[code] ?? code,
-      projectCount: res.meta.total ?? 0,
+      projectCount: projectMatchCount(res, 0, 1),
     });
   }
 
-  results.sort((a, b) => b.projectCount - a.projectCount);
-  return results;
+  results.sort((a, b) => b.projectCount - a.projectCount || a.agency.localeCompare(b.agency));
+  return agencies ? results : results.slice(0, NIH_DEFAULT_AGENCY_LIMIT);
 }
 
 /** Clear the cache. */

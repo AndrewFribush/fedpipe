@@ -11,15 +11,18 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "FARA: Search Registrants", readOnlyHint: true },
     parameters: z.object({
       name: z.string().describe("Registrant person or firm name (substring, case-insensitive) — e.g. 'Ballard', 'BGR', 'Podesta'"),
-      limit: z.number().int().max(100).default(25).describe("Max results (default 25)"),
+      limit: z.number().int().positive().max(100).default(25).describe("Max results (default 25)"),
     }),
     execute: async (args) => {
       const rows = await searchRegistrants(args.name);
-      if (!rows.length) return emptyResponse(`No active FARA registrant matches "${args.name}". This covers currently active registrants only.`);
+      const limit = args.limit ?? 25;
+      const shown = Math.min(rows.length, limit);
+      const meta = { scope: "Currently active registrants", returnedCount: shown, omittedCount: rows.length - shown };
+      if (!rows.length) return emptyResponse(`No active FARA registrant matches "${args.name}". This covers currently active registrants only.`, meta);
       return listResponse(
-        `${rows.length} active FARA registrant(s) match "${args.name}"`,
+        `Showing ${shown} of ${rows.length} active FARA registrant matches for "${args.name}"`,
         {
-          items: rows.slice(0, args.limit).map(r => ({
+          items: rows.map(r => ({
             registrationNumber: r.registrationNumber,
             name: r.name,
             firm: r.businessName ?? undefined,
@@ -27,6 +30,8 @@ export const tools: Tool<any, any>[] = [
             registered: r.registrationDate ?? undefined,
           })),
           total: rows.length,
+          maxItems: limit,
+          meta,
         },
       );
     },

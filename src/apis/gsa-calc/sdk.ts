@@ -79,7 +79,7 @@ export interface CeilingRate {
   laborCategory: string;
   vendorName: string;
   contractNumber: string;
-  currentPrice: number;
+  currentPrice: number | null;
   nextYearPrice: number | null;
   secondYearPrice: number | null;
   educationLevel: string | null;
@@ -108,6 +108,10 @@ export interface WageStats {
 /** Search result wrapper. */
 export interface CeilingRateSearchResult {
   total: number;
+  totalRelation: "eq" | "gte";
+  page: number;
+  pageSize: number;
+  nextPage?: number;
   hits: CeilingRate[];
   wageStats?: WageStats;
   aggregations?: Record<string, unknown>;
@@ -121,6 +125,12 @@ export interface SuggestResult {
 
 // ─── Helpers ─────────────────────────────────────────────────────────
 
+function reportedNumber(value: unknown): number | null {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
 function mapHit(raw: Record<string, unknown>): CeilingRate {
   const src = (raw._source ?? raw) as Record<string, unknown>;
   return {
@@ -128,7 +138,7 @@ function mapHit(raw: Record<string, unknown>): CeilingRate {
     laborCategory: String(src.labor_category ?? ""),
     vendorName: String(src.vendor_name ?? ""),
     contractNumber: String(src.idv_piid ?? ""),
-    currentPrice: Number(src.current_price ?? 0),
+    currentPrice: reportedNumber(src.current_price),
     nextYearPrice: src.next_year_price != null ? Number(src.next_year_price) : null,
     secondYearPrice: src.second_year_price != null ? Number(src.second_year_price) : null,
     educationLevel: (src.education_level as string) || null,
@@ -150,14 +160,13 @@ function extractWageStats(aggs: Record<string, unknown>): WageStats | undefined 
   if (!ws) return undefined;
   const med = aggs.median_price as Record<string, unknown> | undefined;
   const medValues = med?.values as Record<string, number> | undefined;
-  return {
-    count: Number(ws.count ?? 0),
-    min: Number(ws.min ?? 0),
-    max: Number(ws.max ?? 0),
-    avg: Number(ws.avg ?? 0),
-    median: medValues?.["50.0"] ?? null,
-    stdDeviation: Number(ws.std_deviation ?? 0),
-  };
+  const count = reportedNumber(ws.count);
+  const min = reportedNumber(ws.min);
+  const max = reportedNumber(ws.max);
+  const avg = reportedNumber(ws.avg);
+  const stdDeviation = reportedNumber(ws.std_deviation);
+  if (count == null || min == null || max == null || avg == null || stdDeviation == null) return undefined;
+  return { count, min, max, avg, median: reportedNumber(medValues?.["50.0"]), stdDeviation };
 }
 
 /**
@@ -251,8 +260,14 @@ export async function searchCeilingRates(params: {
   if (params.sort) queryParams.sort = params.sort;
 
   // Pagination
-  queryParams.page = params.page ?? 1;
-  queryParams.page_size = params.pageSize ?? 20;
+  const page = params.page ?? 1;
+  const pageSize = params.pageSize ?? 20;
+  const offset = (page - 1) * pageSize;
+  if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(pageSize) || pageSize < 1 || !Number.isSafeInteger(offset)) {
+    throw new Error("GSA CALC+ page and page size must be positive integers.");
+  }
+  queryParams.page = page;
+  queryParams.page_size = pageSize;
 
   // Exclusions
   if (params.exclude) queryParams.exclude = params.exclude;
@@ -264,16 +279,26 @@ export async function searchCeilingRates(params: {
 
   // Response has nested hits structure
   const hitsObj = (res.hits ?? res) as Record<string, unknown>;
-  const totalObj = hitsObj.total as Record<string, unknown> | undefined;
-  const total = totalObj ? Number(totalObj.value ?? 0) : Number(hitsObj.total ?? 0);
-  const rawHits = Array.isArray(hitsObj.hits) ? hitsObj.hits : [];
-  const hits = rawHits.map((h: Record<string, unknown>) => mapHit(h));
+  const rawTotal = hitsObj.total;
+  const totalObj = rawTotal && typeof rawTotal === "object" ? rawTotal as Record<string, unknown> : undefined;
+  const total = reportedNumber(totalObj ? totalObj.value : rawTotal);
+  const relation = totalObj ? totalObj.relation : "eq";
+  const rawHits = hitsObj.hits;
+  if (total == null || !Number.isSafeInteger(total) || total < 0 ||
+      (relation !== "eq" && relation !== "gte") || !Array.isArray(rawHits) ||
+      (relation === "eq" && rawHits.length > Math.max(0, total - offset)) ||
+      (!rawHits.length && offset < total)) {
+    throw new Error("GSA CALC+ returned an incomplete or invalid rates response.");
+  }
+  const hits = rawHits.map((hit: Record<string, unknown>) => mapHit(hit));
+  const nextPage = hits.length && (offset + hits.length < total || (relation === "gte" && hits.length === pageSize))
+    ? page + 1 : undefined;
 
   // Extract aggregations and wage stats
   const aggs = res.aggregations as Record<string, unknown> | undefined;
   const wageStats = aggs ? extractWageStats(aggs) : undefined;
 
-  return { total, hits, wageStats, aggregations: aggs };
+  return { total, totalRelation: relation, page, pageSize, nextPage, hits, wageStats, aggregations: aggs };
 }
 
 /**
@@ -303,18 +328,21 @@ export async function suggestValues(
 }
 
 /**
- * Get all ceiling rates for a specific GSA MAS contract by its IDV PIID.
+ * Get one page of ceiling rates for a specific GSA MAS contract by its IDV PIID.
  *
  * @param piid - Contract number (e.g. "GS10F0303V")
- * @param pageSize - Max results (default 100)
+ * @param pageSize - Results per page (default 100)
+ * @param page - Page number (default 1)
  */
 export async function getRatesByContract(
   piid: string,
   pageSize: number = 100,
+  page: number = 1,
 ): Promise<CeilingRateSearchResult> {
   return searchCeilingRates({
     search: `idv_piid:${piid}`,
     pageSize,
+    page,
   });
 }
 

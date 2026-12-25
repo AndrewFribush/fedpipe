@@ -33,7 +33,7 @@ export interface NfipClaim {
   buildingCoverage: number | null;
 }
 
-const n = (v: unknown) => { const x = Number(v); return Number.isFinite(x) && v != null ? x : null; };
+const n = (v: unknown) => { const x = Number(v); return Number.isFinite(x) && v != null && String(v).trim() !== "" ? x : null; };
 
 function mapClaim(c: Record<string, any>): NfipClaim {
   const bp = n(c.amountPaidOnBuildingClaim), cp = n(c.amountPaidOnContentsClaim);
@@ -48,7 +48,7 @@ function mapClaim(c: Record<string, any>): NfipClaim {
     occupancyType: n(c.occupancyType),
     buildingPaid: bp,
     contentsPaid: cp,
-    totalPaid: bp != null || cp != null ? (bp ?? 0) + (cp ?? 0) : null,
+    totalPaid: bp != null && cp != null ? bp + cp : null,
     buildingCoverage: n(c.totalBuildingInsuranceCoverage),
   };
 }
@@ -62,6 +62,9 @@ export async function searchClaims(params: {
   floodZone?: string;
   limit?: number;
 }): Promise<{ claims: NfipClaim[]; total: number }> {
+  if (params.limit !== undefined && (!Number.isSafeInteger(params.limit) || params.limit < 1)) {
+    throw new Error("NFIP claims limit must be a positive integer.");
+  }
   const filters: string[] = [];
   if (params.state) filters.push(`state eq '${params.state.toUpperCase()}'`);
   if (params.year) filters.push(`yearOfLoss eq ${params.year}`);
@@ -74,9 +77,14 @@ export async function searchClaims(params: {
   };
   if (filters.length) q.$filter = filters.join(" and ");
   const res = await api.get<Record<string, any>>("/api/open/v3/NfipClaims", q);
-  const claims = Array.isArray(res.NfipClaims) ? res.NfipClaims.map(mapClaim) : [];
-  const total = Number(res.metadata?.count ?? claims.length);
-  return { claims, total };
+  const rows = res.NfipClaims;
+  const rawCount = res.metadata?.count;
+  const total = typeof rawCount === "string" && /^\d+$/.test(rawCount) ? Number(rawCount) : rawCount;
+  if (!Array.isArray(rows) || !Number.isSafeInteger(total) || total < rows.length ||
+      (!rows.length && total !== 0) || rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) {
+    throw new Error("NFIP claims response is incomplete or unavailable.");
+  }
+  return { claims: rows.map(mapClaim), total };
 }
 
 export function clearCache(): void {

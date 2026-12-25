@@ -99,6 +99,7 @@ export interface CensusVariable {
   label?: string;
   concept?: string;
   predicateType?: string;
+  predicateOnly?: boolean;
 }
 
 /** Census Variable Match. */
@@ -380,6 +381,16 @@ export async function geocodeAddress(address: string): Promise<{
 
 // ─── Discovery ───────────────────────────────────────────────────────
 
+/** Look up the Census API's variable types and labels for a dataset. */
+export async function getVariableMetadata(dataset: string): Promise<Record<string, CensusVariable>> {
+  const norm = dataset.startsWith("/") ? dataset : `/${dataset}`;
+  const data = await catalogApi.get<{ variables: Record<string, CensusVariable> }>(`/data${norm}/variables.json`);
+  if (!data?.variables || typeof data.variables !== "object" || Array.isArray(data.variables)) {
+    throw new Error(`Census variable metadata is unavailable for ${dataset}.`);
+  }
+  return data.variables;
+}
+
 /** Search a dataset's tables (variable groups) by keyword — e.g. "median income" → B19013. */
 export async function searchTables(dataset: string, keyword: string, maxResults = 20): Promise<CensusTable[]> {
   const norm = dataset.startsWith("/") ? dataset : `/${dataset}`;
@@ -401,12 +412,14 @@ export async function searchTables(dataset: string, keyword: string, maxResults 
   return scored.slice(0, maxResults).map(({ g }) => ({ id: g.name, description: g.description, universe: g.universe, variablesUrl: g.variables }));
 }
 
-/** Variables in one table (group). Estimates only by default — skips margins of error and annotations. */
+/** Variables in one table (group). ACS margins of error and annotations are opt-in. */
 export async function getTableVariables(dataset: string, tableId: string, opts: { includeAll?: boolean } = {}): Promise<CensusVariableMatch[]> {
   const norm = dataset.startsWith("/") ? dataset : `/${dataset}`;
   const data = await catalogApi.get<{ variables: Record<string, CensusVariable> }>(`/data${norm}/groups/${tableId.toUpperCase()}.json`);
-  return Object.entries(data.variables ?? {})
-    .filter(([id]) => opts.includeAll || /E$/.test(id) || /^(NAME|GEO_ID)$/.test(id))
+  if (!data?.variables) throw new Error(`Census variable metadata is unavailable for table ${tableId} in ${dataset}.`);
+  const isAcs = norm.split("/").includes("acs");
+  return Object.entries(data.variables)
+    .filter(([id]) => opts.includeAll || !isAcs || /E$/.test(id) || /^(NAME|GEO_ID)$/.test(id))
     .map(([id, v]) => ({ id, label: (v.label ?? "").replace(/!!/g, " > "), concept: v.concept ?? "" }))
     .sort((a, b) => a.id.localeCompare(b.id));
 }
@@ -447,33 +460,23 @@ export async function searchVariables(
   keyword: string,
   maxResults = 20,
 ): Promise<CensusVariableMatch[]> {
-  const norm = dataset.startsWith("/") ? dataset : `/${dataset}`;
-  const data = await api.get<{ variables: Record<string, CensusVariable> }>(`${norm}/variables.json`);
+  const variables = await getVariableMetadata(dataset);
 
   // Match per token so "travel time work" finds "TRAVEL TIME TO WORK" —
   // a whole-phrase substring test misses labels with intervening words.
-  const tokens = keyword.toLowerCase().split(/\s+/).filter(Boolean);
+  const tokens = [...new Set(keyword.toLowerCase().split(/\s+/).filter(Boolean))];
   if (!tokens.length) return []; // empty keyword would match every variable
-  const all: CensusVariableMatch[] = [];
-  const partial: Array<CensusVariableMatch & { hits: number }> = [];
-  for (const [id, info] of Object.entries(data.variables)) {
-    const label = info.label || "";
-    const concept = info.concept || "";
-    const hay = `${id} ${label} ${concept}`.toLowerCase();
-    const hits = tokens.filter(t => hay.includes(t)).length;
-    if (hits === tokens.length) {
-      all.push({ id, label, concept });
-      if (all.length >= maxResults) break;
-    } else if (hits > 0 && partial.length < 500) {
-      partial.push({ id, label, concept, hits });
-    }
-  }
-  if (all.length) return all;
-  // Nothing matched every token — fall back to best partial matches.
-  return partial
-    .sort((a, b) => b.hits - a.hits)
-    .slice(0, maxResults)
-    .map(({ hits: _hits, ...m }) => m);
+  const ranked = Object.entries(variables)
+    .map(([id, info]) => {
+      const label = info.label ?? "";
+      const concept = info.concept ?? "";
+      const hay = `${id} ${label} ${concept}`.toLowerCase();
+      return { id, label, concept, hits: tokens.filter(token => hay.includes(token)).length };
+    })
+    .filter(variable => variable.hits > 0)
+    .sort((a, b) => b.hits - a.hits || a.id.localeCompare(b.id));
+  const best = ranked[0]?.hits === tokens.length ? ranked.filter(variable => variable.hits === tokens.length) : ranked;
+  return best.slice(0, maxResults).map(({ hits: _hits, ...variable }) => variable);
 }
 
 /** Clear cached responses. */
