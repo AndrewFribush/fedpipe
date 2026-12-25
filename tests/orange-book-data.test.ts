@@ -6,7 +6,7 @@ vi.mock("../src/shared/bulk.js", async original => ({
   ...await original<typeof import("../src/shared/bulk.js")>(),
   bulkDownload: async () => ({ buffer: Buffer.from("fixture"), lastModified: "" }),
   unzipEntries: () => new Map([
-    ["products.txt", Buffer.from("Appl_No~Product_No~Trade_Name~Appl_Type\n123456~001~XY~N\n012345~001~X~N\n012345~002~X~N\n")],
+    ["products.txt", Buffer.from("Appl_No~Product_No~Trade_Name~Appl_Type~Ingredient\n123456~001~XY~N~\n012345~001~X~N~\n012345~002~X~N~\n")],
     ["patent.txt", Buffer.from("Appl_No~Product_No~Patent_No~Delist_Flag~Appl_Type\n012345~001~111~~N\n012345~002~111~Y~N\n123456~001~222~~N\n")],
   ]),
 }));
