@@ -31,6 +31,8 @@ export interface OrangeBookProduct {
 }
 
 export interface OrangeBookPatent {
+  applType: string;
+  delistRequested: boolean;
   applNo: string;
   productNo: string;
   patentNo: string;
@@ -80,6 +82,8 @@ const snapshot = bulkSnapshot(async (): Promise<Loaded> => {
     referenceListedDrug: (r.RLD ?? "").toLowerCase() === "yes",
   }));
   const patents: OrangeBookPatent[] = parseTilde(patRaw.toString("utf8"), ["Appl_No", "Patent_No"]).map(r => ({
+    applType: r.Appl_Type ?? "",
+    delistRequested: r.Delist_Flag?.toUpperCase() === "Y",
     applNo: r.Appl_No ?? "",
     productNo: r.Product_No ?? "",
     patentNo: r.Patent_No ?? "",
@@ -96,17 +100,30 @@ const snapshot = bulkSnapshot(async (): Promise<Loaded> => {
 /** Search approved products by trade name or active ingredient (substring). */
 export async function searchProducts(query: string, limit = 25): Promise<{ rows: OrangeBookProduct[]; total: number }> {
   const q = query.trim().toUpperCase();
+  if (!q) throw new Error("Provide a trade name or active ingredient.");
   const { products } = await snapshot.get();
-  const rows = products.filter(p => p.tradeName.toUpperCase().includes(q) || p.ingredient.toUpperCase().includes(q));
+  const exact: OrangeBookProduct[] = [];
+  const partial: OrangeBookProduct[] = [];
+  for (const product of products) {
+    const trade = product.tradeName.toUpperCase();
+    const ingredient = product.ingredient.toUpperCase();
+    if (trade === q || ingredient === q || ingredient.split(";").some(chem => chem.trim() === q)) exact.push(product);
+    else if (trade.includes(q) || ingredient.includes(q)) partial.push(product);
+  }
+  const rows = [...exact, ...partial];
   return { rows: rows.slice(0, limit), total: rows.length };
 }
 
 /** Patents (and expiry) listed for an application number. */
-export async function patentsForApplication(applNo: string): Promise<{ product: OrangeBookProduct | null; patents: OrangeBookPatent[] }> {
-  const no = applNo.replace(/\D/g, "");
+export async function patentsForApplication(applNo: string): Promise<{ product: OrangeBookProduct | null; products: OrangeBookProduct[]; patents: OrangeBookPatent[] }> {
+  const input = /^(?:(ANDA|NDA)\s*[-#]?\s*)?(\d{1,6})$/i.exec(applNo.trim());
+  if (!input) throw new Error("Provide a one- to six-digit Orange Book application number, optionally prefixed with NDA or ANDA.");
+  const no = input[2].padStart(6, "0");
+  const type = input[1]?.toUpperCase()[0];
   const { products, patents } = await snapshot.get();
-  const product = products.find(p => p.applNo === no) ?? null;
-  return { product, patents: patents.filter(p => p.applNo === no) };
+  const matchingProducts = products.filter(row => row.applNo === no && (!type || row.applType === type));
+  const matchingPatents = patents.filter(row => row.applNo === no && (!type || row.applType === type));
+  return { product: matchingProducts[0] ?? null, products: matchingProducts, patents: matchingPatents };
 }
 
 export function clearCache(): void {

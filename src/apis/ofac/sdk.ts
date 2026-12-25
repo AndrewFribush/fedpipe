@@ -12,7 +12,9 @@
 
 import { bulkDownload, bulkSnapshot, csvRecords } from "../../shared/bulk.js";
 
-const URL = "https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.CSV";
+const EXPORTS = "https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports";
+const SDN_URL = `${EXPORTS}/SDN.CSV`;
+const ALIAS_URL = `${EXPORTS}/ALT.CSV`;
 
 /** One SDN entry. The CSV is headerless; columns are the standard SDN layout. */
 export interface SdnEntry {
@@ -41,26 +43,67 @@ function mapRow(r: string[]): SdnEntry {
   };
 }
 
-const snapshot = bulkSnapshot(async () => {
-  const { buffer } = await bulkDownload(URL, {}, 16 * 1024 * 1024);
-  const rows: SdnEntry[] = [];
-  for (const rec of csvRecords(buffer.toString("utf8"))) {
-    if (rec.length < 4 || !/^\d+$/.test(rec[0].trim()) || !rec[1].trim()) {
-      throw new Error("ofac: unexpected SDN CSV row");
-    }
-    rows.push(mapRow(rec));
+async function exportRows(url: string, maxBytes: number): Promise<string[][]> {
+  const { buffer } = await bulkDownload(url, {}, maxBytes);
+  const records: string[][] = [];
+  for (const record of csvRecords(buffer.toString("utf8"))) {
+    if (record.length === 1 && !record[0].replace(/\x1a/g, "").trim()) continue; // blank line or end-of-file mark
+    if (record.length < 4 || !/^\d+$/.test(record[0].trim())) throw new Error("ofac: unexpected row in a sanctions export");
+    records.push(record);
   }
-  if (!rows.length) throw new Error("ofac: empty SDN CSV");
-  return rows;
+  return records;
+}
+
+// Both exports are needed: a screening without aliases would miss people.
+const snapshot = bulkSnapshot(async () => {
+  const [primary, alternate] = await Promise.all([
+    exportRows(SDN_URL, 16 * 1024 * 1024),
+    exportRows(ALIAS_URL, 16 * 1024 * 1024),
+  ]);
+  const rows = primary.map(mapRow);
+  if (rows.some(row => !row.name)) throw new Error("ofac: an SDN row has no name");
+  const ids = new Set(rows.map(row => row.id));
+  const aliases = new Map<string, Set<string>>();
+  let unlinkedAliases = 0;
+  for (const record of alternate) {
+    const id = record[0].trim();
+    const name = clean(record[3]);
+    if (!name) continue;
+    if (!ids.has(id)) {
+      unlinkedAliases++;
+      continue;
+    }
+    const names = aliases.get(id) ?? new Set<string>();
+    names.add(name);
+    aliases.set(id, names);
+  }
+  const aliasCount = [...aliases.values()].reduce((count, names) => count + names.size, 0);
+  if (!rows.length || !aliasCount) throw new Error("OFAC screening requires usable SDN.CSV and ALT.CSV exports.");
+  return { rows, aliases, aliasCount, unlinkedAliases };
 }, 6 * 60 * 60 * 1000);
 const entries = snapshot.get;
 
-/** Search the SDN list by name substring (case-insensitive). */
-export async function searchSdn(query: string, limit = 25): Promise<{ matches: SdnEntry[]; total: number; listSize: number }> {
-  const q = query.trim().toLowerCase();
-  const all = await entries();
-  const matches = all.filter(e => e.name.toLowerCase().includes(q));
-  return { matches: matches.slice(0, limit), total: matches.length, listSize: all.length };
+function nameTokens(name: string): string[] {
+  return name.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+}
+
+/** Search primary names and aliases by whole tokens in any order. */
+export async function searchSdn(query: string, limit = 25): Promise<{
+  matches: (SdnEntry & { matchedAliases: string[] })[]; total: number; listSize: number; aliasCount: number; unlinkedAliases: number;
+}> {
+  const tokens = nameTokens(query);
+  if (!tokens.length) throw new Error("Provide a name containing letters or numbers for OFAC screening.");
+  if (!Number.isInteger(limit) || limit < 1) throw new Error("OFAC match limit must be a positive integer.");
+  const { rows, aliases, aliasCount, unlinkedAliases } = await entries();
+  const matchesName = (name: string) => {
+    const words = nameTokens(name);
+    return tokens.every(token => words.includes(token));
+  };
+  const matches = rows.flatMap(entry => {
+    const matchedAliases = [...(aliases.get(entry.id) ?? [])].filter(matchesName);
+    return matchedAliases.length || matchesName(entry.name) ? [{ ...entry, matchedAliases }] : [];
+  });
+  return { matches: matches.slice(0, limit), total: matches.length, listSize: rows.length, aliasCount, unlinkedAliases };
 }
 
 export function clearCache(): void {

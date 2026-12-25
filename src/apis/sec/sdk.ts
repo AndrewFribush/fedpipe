@@ -108,6 +108,9 @@ export interface SecXbrlObservation {
 /** Sec Search Result. */
 export interface SecSearchResult {
   total: number;
+  totalIsLowerBound: boolean;
+  startDate?: string;
+  endDate?: string;
   hits: {
     names: string[];
     form: string;
@@ -127,6 +130,8 @@ export interface SecCompanyConcept {
   unit: string;
   annual: SecXbrlObservation[];
   quarterly: SecXbrlObservation[];
+  annualTotal: number;
+  quarterlyTotal: number;
 }
 
 /** One company's value for a concept in a reporting frame (frames API). */
@@ -173,6 +178,9 @@ export interface SecRecentFiling {
 
 /** One non-derivative transaction reported on a Form 4. */
 export interface SecInsiderTransaction {
+  form?: string;
+  derivative?: boolean;
+  reportingOwnerId?: string;
   filingDate: string;
   accessionNumber: string;
   owner: string;
@@ -194,9 +202,10 @@ export interface SecInsiderTransaction {
 export interface SecInsiderSummary {
   filings: number;
   transactions: number;
+  unpricedOpenMarketTransactions: number;
   openMarketBuys: { count: number; shares: number; value: number };
   openMarketSells: { count: number; shares: number; value: number };
-  byOwner: { owner: string; relationship: string; bought: number; sold: number; netShares: number; lastTransaction: string }[];
+  byOwner: { owner: string; reportingOwnerId?: string; relationship: string; bought: number; sold: number; netShares: number; lastTransaction: string }[];
 }
 
 // ─── Reference data ──────────────────────────────────────────────────
@@ -312,26 +321,29 @@ export async function getCompanyByCik(cik: string): Promise<SecCompany> {
  * Search the XBRL concepts a company actually reports, by keyword — solves
  * "what's the exact concept name?" before calling getCompanyConcept.
  */
-export async function searchConcepts(cik: string, keyword: string, maxResults = 25): Promise<Array<{
-  taxonomy: string; concept: string; label: string | null; unit: string; latestValue: number | null; latestPeriod: string | null;
-}>> {
+export async function searchConcepts(cik: string, keyword: string, maxResults = 25) {
+  return (await queryConcepts(cik, keyword, maxResults)).rows;
+}
+
+export async function queryConcepts(cik: string, keyword: string, maxResults = 25) {
   const facts = await getCompanyFacts(cik);
   const tokens = keyword.toLowerCase().split(/\s+/).filter(Boolean);
   const out: Array<{ taxonomy: string; concept: string; label: string | null; unit: string; latestValue: number | null; latestPeriod: string | null; hits: number }> = [];
-  for (const [taxonomy, concepts] of Object.entries((facts as unknown as { facts: Record<string, Record<string, { label?: string; units?: Record<string, Array<{ end?: string; val?: number; fy?: number }>> }>> }).facts ?? {})) {
-    for (const [concept, info] of Object.entries(concepts)) {
+  for (const [taxonomy, concepts] of Object.entries(facts.facts ?? {})) {
+    for (const [concept, info] of Object.entries(concepts ?? {})) {
       const hay = `${concept} ${info.label ?? ""}`.toLowerCase();
       const hits = tokens.filter(t => hay.includes(t)).length;
       if (hits === 0) continue;
-      const [unit, series] = Object.entries(info.units ?? {})[0] ?? ["", []];
-      const latest = [...(series ?? [])].sort((a, b) => (b.end ?? "").localeCompare(a.end ?? ""))[0];
+      const unit = preferredUnit(info.units ?? {}) ?? "";
+      const latest = latestObservation(info.units?.[unit] ?? []);
       out.push({ taxonomy, concept, label: info.label ?? null, unit, latestValue: latest?.val ?? null, latestPeriod: latest?.end ?? null, hits });
     }
   }
-  return out
+  const rows = out
     .sort((a, b) => b.hits - a.hits || (a.concept.length - b.concept.length))
     .slice(0, maxResults)
     .map(({ hits: _h, ...r }) => r);
+  return { rows, total: out.length };
 }
 
 export async function getCompanyFacts(cik: string): Promise<SecCompanyFacts> {
@@ -352,14 +364,16 @@ export async function searchEdgar(
     forms: opts.forms,
     startdt: startDate,
     enddt: endDate,
+    dateRange: startDate && endDate ? "custom" : "all",
   };
   const raw = await searchApi.get<Record<string, unknown>>("/search-index", params);
   const hits = raw.hits as Record<string, unknown> | undefined;
-  const total = (hits?.total as Record<string, unknown>)?.value as number || 0;
+  const hitCount = hits?.total as { value?: number; relation?: string } | undefined;
+  const total = hitCount?.value ?? 0;
   const rawHits = (hits?.hits as Record<string, unknown>[]) || [];
 
   return {
-    total,
+    total, totalIsLowerBound: hitCount?.relation === "gte", startDate, endDate,
     hits: rawHits.map(hit => {
       const source = hit._source as Record<string, unknown>;
       return {
@@ -372,6 +386,45 @@ export async function searchEdgar(
   };
 }
 
+function preferredUnit(units: Record<string, SecXbrlObservation[]>): string | undefined {
+  return units.USD?.length ? "USD" : Object.keys(units).find(unit => units[unit]?.length);
+}
+
+function filingOrder(a: SecXbrlObservation, b: SecXbrlObservation): number {
+  return (a.filed ?? "").localeCompare(b.filed ?? "") ||
+    Number(a.form.endsWith("/A")) - Number(b.form.endsWith("/A")) ||
+    (a.accn ?? "").localeCompare(b.accn ?? "");
+}
+
+function latestObservation(obs: SecXbrlObservation[]): SecXbrlObservation | undefined {
+  return obs.reduce<SecXbrlObservation | undefined>((best, row) =>
+    row.end && (!best || row.end > best.end! || (row.end === best.end && filingOrder(row, best) > 0)) ? row : best,
+  undefined);
+}
+
+function comparablePeriods(obs: SecXbrlObservation[], annual: boolean): SecXbrlObservation[] {
+  const periods = new Map<string, SecXbrlObservation>();
+  const form = annual ? /^(?:10-K|20-F|40-F)(?:\/A)?$/ : /^10-Q(?:\/A)?$/;
+  for (const row of obs) {
+    if (!row.end || !form.test(row.form)) continue;
+    if (row.start) {
+      const days = (Date.parse(row.end) - Date.parse(row.start)) / 86_400_000;
+      // Allow 52/53-week years and fiscal quarters with unequal month lengths.
+      if (!(days >= (annual ? 330 : 70) && days <= (annual ? 400 : 110))) continue;
+    }
+    const key = `${row.start ?? ""}/${row.end}`;
+    const prior = periods.get(key);
+    if (!prior || filingOrder(row, prior) > 0) periods.set(key, row);
+  }
+  return [...periods.values()].sort((a, b) => a.end!.localeCompare(b.end!));
+}
+
+function conceptPeriods(obs: SecXbrlObservation[], quarterlyLimit: number) {
+  const annual = comparablePeriods(obs, true);
+  const quarterly = comparablePeriods(obs, false);
+  return { annual: annual.slice(-20), quarterly: quarterly.slice(-quarterlyLimit), annualTotal: annual.length, quarterlyTotal: quarterly.length };
+}
+
 /**
  * Extract a specific XBRL concept from company facts.
  * Traverses facts["us-gaap"][concept].units.USD
@@ -379,7 +432,7 @@ export async function searchEdgar(
 export function extractConceptData(
   facts: SecCompanyFacts,
   concept: string,
-): { concept: string; label: string; description: string; unit: string; annual: SecXbrlObservation[]; quarterly: SecXbrlObservation[] } | null {
+): { concept: string; label: string; description: string; unit: string; annual: SecXbrlObservation[]; quarterly: SecXbrlObservation[]; annualTotal: number; quarterlyTotal: number } | null {
   const usgaap = facts.facts["us-gaap"];
   if (!usgaap) return null;
 
@@ -393,7 +446,7 @@ export function extractConceptData(
     resolvedName = key;
   }
 
-  const unitKey = Object.keys(conceptData.units)[0];
+  const unitKey = preferredUnit(conceptData.units);
   if (!unitKey) return null;
 
   const allData = conceptData.units[unitKey];
@@ -402,8 +455,7 @@ export function extractConceptData(
     label: conceptData.label || resolvedName,
     description: conceptData.description || "",
     unit: unitKey,
-    annual: allData.filter(d => d.form === "10-K").slice(-20),
-    quarterly: allData.filter(d => d.form === "10-Q").slice(-8),
+    ...conceptPeriods(allData, 8),
   };
 }
 
@@ -422,9 +474,9 @@ export function summarizeFinancials(facts: SecCompanyFacts): {
     .filter(m => usgaap[m])
     .map(m => {
       const concept = usgaap[m];
-      const unitKey = Object.keys(concept.units)[0];
+      const unitKey = preferredUnit(concept.units);
       const data = unitKey ? concept.units[unitKey] : [];
-      const latest = data[data.length - 1];
+      const latest = latestObservation(data);
       return {
         concept: m,
         label: (xbrlConcepts as Record<string, string>)[m],
@@ -456,13 +508,8 @@ export async function getCompanyConcept(
     label?: string; description?: string; units: Record<string, SecXbrlObservation[]>;
   }>(`/api/xbrl/companyconcept/CIK${padCik(cik)}/${taxonomy}/${tag}.json`);
   if (!raw || !raw.units) return null;
-  // Prefer USD when a concept reports multiple units (e.g. EPS); else first available.
-  const unit = raw.units["USD"] ? "USD" : Object.keys(raw.units)[0];
+  const unit = preferredUnit(raw.units);
   if (!unit) return null;
-  const obs = raw.units[unit] ?? [];
-  // Annual: 10-K (domestic), 20-F/40-F (foreign filers), plus amendments (e.g. 10-K/A).
-  const isAnnual = (f: string) => /^(10-K|20-F|40-F)/.test(f);
-  const isQuarterly = (f: string) => /^10-Q/.test(f);
   return {
     cik: raw.cik,
     entityName: raw.entityName,
@@ -471,8 +518,7 @@ export async function getCompanyConcept(
     label: raw.label ?? tag,
     description: raw.description ?? "",
     unit,
-    annual: obs.filter(d => isAnnual(d.form)).slice(-20),
-    quarterly: obs.filter(d => isQuarterly(d.form)).slice(-12),
+    ...conceptPeriods(raw.units[unit], 12),
   };
 }
 
@@ -515,19 +561,30 @@ export async function getFrame(opts: {
 /** Clear cached responses from both clients. */
 // ─── Ticker → CIK ────────────────────────────────────────────────────
 
-/** Look up companies by ticker or name fragment using SEC's official ticker table (~10k listed issuers). */
+/** Normalize punctuation and spacing in SEC registrant names. */
+export function normalizeRegistrantName(value: string): string {
+  return value.toLowerCase().replace(/['’.,]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+/** Look up companies by ticker or name fragment using SEC's official ticker table. */
 export async function lookupTicker(query: string, limit = 10): Promise<SecTickerEntry[]> {
+  return (await queryTicker(query, limit)).rows;
+}
+
+export async function queryTicker(query: string, limit = 10) {
+  const q = normalizeRegistrantName(query);
+  if (!q) return { rows: [], total: 0 };
   const table = await wwwApi.get<Record<string, { cik_str: number; ticker: string; title: string }>>("/files/company_tickers.json");
-  // EDGAR's ticker table writes names without punctuation ("O REILLY
-  // AUTOMOTIVE") — normalize both sides so "O'Reilly" still matches.
-  const norm = (x: string) => x.toLowerCase().replace(/['’.,]/g, " ").replace(/\s+/g, " ").trim();
-  const q = norm(query);
   const rows = Object.values(table).map(r => ({ cik: String(r.cik_str).padStart(10, "0"), ticker: r.ticker, name: r.title }));
-  const exact = rows.filter(r => r.ticker.toLowerCase() === query.trim().toLowerCase());
-  if (exact.length) return exact;
-  const nameHits = rows.filter(r => norm(r.name).includes(q) || r.ticker.toLowerCase().startsWith(q));
-  nameHits.sort((a, b) => Number(!norm(a.name).startsWith(q)) - Number(!norm(b.name).startsWith(q)) || a.name.length - b.name.length);
-  return nameHits.slice(0, limit);
+  const exactTicker = rows.filter(r => r.ticker.toLowerCase() === query.trim().toLowerCase());
+  if (exactTicker.length) return { rows: exactTicker.slice(0, limit).map(row => ({ ...row, match: "ticker" as const })), total: exactTicker.length };
+  const nameHits = rows.filter(r => normalizeRegistrantName(r.name).includes(q) || r.ticker.toLowerCase().startsWith(q));
+  const labeled = nameHits.map(row => ({
+    ...row, match: normalizeRegistrantName(row.name) === q ? "name" as const : "partial" as const,
+  }));
+  labeled.sort((a, b) => Number(a.match === "partial") - Number(b.match === "partial") ||
+    Number(!normalizeRegistrantName(a.name).startsWith(q)) - Number(!normalizeRegistrantName(b.name).startsWith(q)) || a.name.length - b.name.length);
+  return { rows: labeled.slice(0, limit), total: labeled.length };
 }
 
 // ─── Filings ─────────────────────────────────────────────────────────
@@ -537,16 +594,20 @@ function filingUrl(cik: string, accession: string, doc: string): string {
 }
 
 /** Recent filings for a company, optionally filtered by form type, with 8-K items decoded. */
-export async function getRecentFilings(cik: string, opts: { forms?: string[]; limit?: number; since?: string } = {}): Promise<{ company: string; filings: SecRecentFiling[] }> {
+export async function getRecentFilings(cik: string, opts: { forms?: string[]; excludeForms?: string[]; limit?: number; since?: string } = {}): Promise<{ company: string; filings: SecRecentFiling[]; total: number }> {
   const sub = await getCompanyByCik(cik);
   const r = sub.filings?.recent as unknown as Record<string, string[]> | undefined;
-  if (!r) return { company: sub.name, filings: [] };
+  if (!r) return { company: sub.name, filings: [], total: 0 };
   const wanted = opts.forms?.map(f => f.toUpperCase());
+  const excluded = new Set(opts.excludeForms);
   const out: SecRecentFiling[] = [];
-  for (let i = 0; i < r.form.length && out.length < (opts.limit ?? 25); i++) {
+  let total = 0;
+  for (let i = 0; i < r.form.length; i++) {
     const form = r.form[i];
     if (wanted && !wanted.some(w => form.toUpperCase() === w || form.toUpperCase() === `${w}/A`)) continue;
-    if (opts.since && r.filingDate[i] < opts.since) continue;
+    if (excluded.has(form) || (opts.since && r.filingDate[i] < opts.since)) continue;
+    total++;
+    if (out.length >= (opts.limit ?? 25)) continue;
     const items = (r.items?.[i] ?? "").split(",").map(s => s.trim()).filter(Boolean);
     out.push({
       form, filingDate: r.filingDate[i], reportDate: r.reportDate?.[i] || null,
@@ -557,13 +618,18 @@ export async function getRecentFilings(cik: string, opts: { forms?: string[]; li
       isXBRL: r.isXBRL?.[i] === "1" || (r.isXBRL?.[i] as unknown) === 1,
     });
   }
-  return { company: sub.name, filings: out };
+  return { company: sub.name, filings: out, total };
 }
 
 // ─── Insider transactions (Forms 3/4/5) ──────────────────────────────
 
 const xml = new XMLParser({ ignoreAttributes: true, parseTagValue: false, trimValues: true });
-const num = (v: unknown): number | null => { const n = Number(typeof v === "object" && v ? (v as { value?: unknown }).value : v); return Number.isFinite(n) ? n : null; };
+const num = (v: unknown): number | null => {
+  const value = typeof v === "object" && v ? (v as { value?: unknown }).value : v;
+  if (value == null || String(value).trim() === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+};
 const str = (v: unknown): string => (typeof v === "object" && v ? String((v as { value?: unknown }).value ?? "") : v == null ? "" : String(v));
 const arr = <T>(v: T | T[] | undefined): T[] => (v == null ? [] : Array.isArray(v) ? v : [v]);
 
@@ -578,82 +644,179 @@ function describeRelationship(o: Record<string, unknown> | undefined): string {
   return parts.join("; ");
 }
 
+interface OwnershipFiling {
+  filing: SecRecentFiling;
+  ownerId: string;
+  originalDate: string;
+  rows: SecInsiderTransaction[];
+}
+
+function transactionKey(row: SecInsiderTransaction): string {
+  return JSON.stringify([
+    row.security.toLowerCase().replace(/\s+/g, " ").trim(), row.transactionDate, row.code,
+    row.acquiredOrDisposed, row.ownership, row.derivative,
+  ]);
+}
+
+function foldOwnershipAmendments(filings: OwnershipFiling[]) {
+  const roots: OwnershipFiling[] = [];
+  let amendmentsFolded = 0;
+  let amendmentsUnresolved = 0;
+  for (const current of [...filings].reverse()) {
+    const { filing, ownerId, originalDate, rows } = current;
+    if (!filing.form.endsWith("/A")) {
+      roots.push(current);
+      continue;
+    }
+    const keys = new Set(rows.map(transactionKey));
+    const matches = roots.filter(prior =>
+      ownerId && prior.ownerId === ownerId && prior.filing.form === filing.form.slice(0, -2) &&
+      (originalDate ? prior.filing.filingDate === originalDate
+        : filing.reportDate && prior.filing.reportDate === filing.reportDate) &&
+      prior.rows.some(row => keys.has(transactionKey(row))),
+    );
+    if (matches.length !== 1) {
+      amendmentsUnresolved++;
+      roots.push(current);
+      continue;
+    }
+
+    const prior = matches[0];
+    const remaining = [...prior.rows];
+    const changes = new Map<string, SecInsiderTransaction[]>();
+    let replaced = 0;
+    for (const row of rows) {
+      const key = transactionKey(row);
+      const same = remaining.findIndex(previous =>
+        transactionKey(previous) === key && previous.shares === row.shares &&
+        previous.pricePerShare === row.pricePerShare && previous.sharesOwnedAfter === row.sharesOwnedAfter,
+      );
+      if (same >= 0) {
+        remaining.splice(same, 1);
+        replaced++;
+      } else {
+        const group = changes.get(key) ?? [];
+        group.push(row);
+        changes.set(key, group);
+      }
+    }
+    for (const [key, corrected] of changes) {
+      const matching = remaining.filter(row => transactionKey(row) === key);
+      if (matching.length === 1 && corrected.length === 1) {
+        remaining.splice(remaining.indexOf(matching[0]), 1);
+        replaced++;
+      } else if (matching.length) {
+        // Several trades look alike. Keep their rows and signal the ambiguity.
+        amendmentsUnresolved++;
+        break;
+      }
+    }
+    if (replaced) amendmentsFolded++;
+    prior.rows = [...remaining, ...rows];
+  }
+  const byAccession = new Map(filings.map(({ filing }, index) => [filing.accessionNumber, index]));
+  const transactions = roots.flatMap(root => root.rows).sort((a, b) =>
+    (byAccession.get(a.accessionNumber) ?? 0) - (byAccession.get(b.accessionNumber) ?? 0),
+  );
+  return { transactions, amendmentsFolded, amendmentsUnresolved };
+}
+
 /**
  * Parse insider transactions from a company's recent Form 4 (and optionally 3/5) filings.
  * Fetches each filing's XML from the EDGAR archive — one request per filing.
  */
-export async function getInsiderTransactions(cik: string, opts: { filings?: number; forms?: string[]; since?: string; includeDerivatives?: boolean } = {}): Promise<{ company: string; transactions: SecInsiderTransaction[]; filingsParsed: number }> {
+export async function getInsiderTransactions(cik: string, opts: { filings?: number; forms?: string[]; since?: string; includeDerivatives?: boolean } = {}): Promise<{ company: string; transactions: SecInsiderTransaction[]; filingsParsed: number; filingsAvailable: number; filingsSelected: number; unavailableFilings: { accessionNumber: string; reason: string }[]; amendmentsFolded: number; amendmentsUnresolved: number }> {
   const forms = opts.forms ?? ["4"];
-  const { company, filings } = await getRecentFilings(cik, { forms, limit: opts.filings ?? 10, since: opts.since });
-  const transactions: SecInsiderTransaction[] = [];
-  let parsed = 0;
+  const { company, filings, total } = await getRecentFilings(cik, { forms, limit: opts.filings ?? 10, since: opts.since });
+  const parsed: OwnershipFiling[] = [];
+  const unavailableFilings: { accessionNumber: string; reason: string }[] = [];
   for (const f of filings) {
     // primaryDocument is the styled view ("xslF345X06/form4.xml"); the raw XML is the bare filename
     const rawDoc = f.primaryDocument.replace(/^xsl[^/]+\//, "");
-    if (!/\.xml$/i.test(rawDoc)) continue;
-    let text: string;
-    try { text = await wwwApi.getText(`/Archives/edgar/data/${Number(cik)}/${f.accessionNumber.replace(/-/g, "")}/${rawDoc}`); }
-    catch { continue; }
-    const doc = xml.parse(text)?.ownershipDocument;
-    if (!doc) continue;
-    parsed++;
+    let doc;
+    try {
+      if (!/\.xml$/i.test(rawDoc)) throw new Error("Ownership XML filename missing.");
+      const text = await wwwApi.getText(`/Archives/edgar/data/${Number(cik)}/${f.accessionNumber.replace(/-/g, "")}/${rawDoc}`);
+      doc = xml.parse(text)?.ownershipDocument;
+      if (!doc || typeof doc !== "object") throw new Error("Ownership document missing from filing.");
+    } catch (error) {
+      unavailableFilings.push({ accessionNumber: f.accessionNumber, reason: String((error as Error).message ?? error) });
+      continue;
+    }
+    const transactions: SecInsiderTransaction[] = [];
     const owners = arr<Record<string, unknown>>(doc.reportingOwner);
     const owner = owners.map(o => str((o.reportingOwnerId as Record<string, unknown>)?.rptOwnerName)).filter(Boolean).join("; ");
+    const ownerIds = owners.map(o => str((o.reportingOwnerId as Record<string, unknown>)?.rptOwnerCik));
+    const reportingOwnerId = ownerIds.length && ownerIds.every(Boolean) ? [...new Set(ownerIds)].sort().join(",") : undefined;
     const relationship = owners.map(o => describeRelationship(o.reportingOwnerRelationship as Record<string, unknown>)).filter(Boolean).join("; ");
-    const tables = [doc.nonDerivativeTable?.nonDerivativeTransaction, ...(opts.includeDerivatives ? [doc.derivativeTable?.derivativeTransaction] : [])];
+    const tables = [{ table: doc.nonDerivativeTable, prefix: "nonDerivative", derivative: false }];
+    if (opts.includeDerivatives) tables.push({ table: doc.derivativeTable, prefix: "derivative", derivative: true });
 
-    // Forms 3 (and sometimes 4/5) report positions as *holdings* rather than
-    // transactions — emit them as code "H" rows so Form 3 parsing isn't empty.
-    const holdings = [doc.nonDerivativeTable?.nonDerivativeHolding, ...(opts.includeDerivatives ? [doc.derivativeTable?.derivativeHolding] : [])];
-    for (const h of holdings.flatMap(t => arr<Record<string, unknown>>(t as never))) {
-      const post = h.postTransactionAmounts as Record<string, unknown> | undefined;
-      transactions.push({
-        filingDate: f.filingDate, accessionNumber: f.accessionNumber, owner, relationship,
-        security: str(h.securityTitle), transactionDate: null,
-        code: "H", codeMeaning: "Holding (reported position, no transaction)",
-        acquiredOrDisposed: null, shares: null, pricePerShare: null, value: null,
-        sharesOwnedAfter: num(post?.sharesOwnedFollowingTransaction),
-        ownership: str((h.ownershipNature as Record<string, unknown>)?.directOrIndirectOwnership),
-        url: f.url,
-      });
+    // Forms 3 (and sometimes 4/5) report positions as holdings.
+    for (const { table, prefix, derivative } of tables) {
+      for (const h of arr<Record<string, unknown>>(table?.[`${prefix}Holding`])) {
+        const post = h.postTransactionAmounts as Record<string, unknown> | undefined;
+        transactions.push({
+          filingDate: f.filingDate, accessionNumber: f.accessionNumber, form: f.form, derivative, owner, reportingOwnerId, relationship,
+          security: str(h.securityTitle), transactionDate: null,
+          code: "H", codeMeaning: "Holding (reported position, no transaction)",
+          acquiredOrDisposed: null, shares: null, pricePerShare: null, value: null,
+          sharesOwnedAfter: num(post?.sharesOwnedFollowingTransaction),
+          ownership: str((h.ownershipNature as Record<string, unknown>)?.directOrIndirectOwnership),
+          url: f.url,
+        });
+      }
+      for (const tx of arr<Record<string, unknown>>(table?.[`${prefix}Transaction`])) {
+        const amounts = tx.transactionAmounts as Record<string, unknown> | undefined;
+        const post = tx.postTransactionAmounts as Record<string, unknown> | undefined;
+        const coding = tx.transactionCoding as Record<string, unknown> | undefined;
+        const code = str(coding?.transactionCode);
+        const shares = num(amounts?.transactionShares);
+        const price = num(amounts?.transactionPricePerShare);
+        transactions.push({
+          filingDate: f.filingDate, accessionNumber: f.accessionNumber, form: f.form, derivative, owner, reportingOwnerId, relationship,
+          security: str(tx.securityTitle), transactionDate: str(tx.transactionDate),
+          code, codeMeaning: FORM4_CODES[code] ?? code,
+          acquiredOrDisposed: str(amounts?.transactionAcquiredDisposedCode),
+          shares, pricePerShare: price, value: shares != null && price != null ? Math.round(shares * price * 100) / 100 : null,
+          sharesOwnedAfter: num(post?.sharesOwnedFollowingTransaction),
+          ownership: str((tx.ownershipNature as Record<string, unknown>)?.directOrIndirectOwnership),
+          url: f.url,
+        });
+      }
     }
-    for (const tx of tables.flatMap(t => arr<Record<string, unknown>>(t as never))) {
-      const amounts = tx.transactionAmounts as Record<string, unknown> | undefined;
-      const post = tx.postTransactionAmounts as Record<string, unknown> | undefined;
-      const coding = tx.transactionCoding as Record<string, unknown> | undefined;
-      const code = str(coding?.transactionCode);
-      const shares = num(amounts?.transactionShares);
-      const price = num(amounts?.transactionPricePerShare);
-      transactions.push({
-        filingDate: f.filingDate, accessionNumber: f.accessionNumber, owner, relationship,
-        security: str(tx.securityTitle), transactionDate: str(tx.transactionDate),
-        code, codeMeaning: FORM4_CODES[code] ?? code,
-        acquiredOrDisposed: str(amounts?.transactionAcquiredDisposedCode),
-        shares, pricePerShare: price, value: shares != null && price != null ? Math.round(shares * price * 100) / 100 : null,
-        sharesOwnedAfter: num(post?.sharesOwnedFollowingTransaction),
-        ownership: str((tx.ownershipNature as Record<string, unknown>)?.directOrIndirectOwnership),
-        url: f.url,
-      });
-    }
+    parsed.push({
+      filing: f, ownerId: reportingOwnerId ?? "",
+      originalDate: str(doc.dateOfOriginalSubmission), rows: transactions,
+    });
   }
-  return { company, transactions, filingsParsed: parsed };
+  if (unavailableFilings.length && !parsed.length) {
+    throw new Error(`${unavailableFilings.length} SEC ownership filings unavailable: ${unavailableFilings[0].reason}`);
+  }
+  return {
+    company, ...foldOwnershipAmendments(parsed), filingsParsed: parsed.length,
+    filingsAvailable: total, filingsSelected: filings.length, unavailableFilings,
+  };
 }
 
 /** Aggregate insider transactions into buys/sells and per-owner totals. */
 export function summarizeInsiderTransactions(txs: SecInsiderTransaction[], filings: number): SecInsiderSummary {
   const buys = { count: 0, shares: 0, value: 0 }, sells = { count: 0, shares: 0, value: 0 };
   const owners = new Map<string, SecInsiderSummary["byOwner"][number]>();
+  let unpricedOpenMarketTransactions = 0;
   for (const t of txs) {
-    const o = owners.get(t.owner) ?? { owner: t.owner, relationship: t.relationship, bought: 0, sold: 0, netShares: 0, lastTransaction: t.transactionDate ?? "" };
+    const ownerKey = t.reportingOwnerId ? `cik:${t.reportingOwnerId}` : `name:${t.owner || t.accessionNumber}`;
+    const o = owners.get(ownerKey) ?? { owner: t.owner, reportingOwnerId: t.reportingOwnerId, relationship: t.relationship, bought: 0, sold: 0, netShares: 0, lastTransaction: t.transactionDate ?? "" };
+    if ((t.code === "P" || t.code === "S") && t.value == null) unpricedOpenMarketTransactions++;
     if (t.code === "P") { buys.count++; buys.shares += t.shares ?? 0; buys.value += t.value ?? 0; }
     if (t.code === "S") { sells.count++; sells.shares += t.shares ?? 0; sells.value += t.value ?? 0; }
     if (t.acquiredOrDisposed === "A") { o.bought += t.shares ?? 0; o.netShares += t.shares ?? 0; }
     if (t.acquiredOrDisposed === "D") { o.sold += t.shares ?? 0; o.netShares -= t.shares ?? 0; }
     if (t.transactionDate && t.transactionDate > o.lastTransaction) o.lastTransaction = t.transactionDate;
-    owners.set(t.owner, o);
+    owners.set(ownerKey, o);
   }
   const round = (x: { count: number; shares: number; value: number }) => ({ ...x, value: Math.round(x.value) });
-  return { filings, transactions: txs.length, openMarketBuys: round(buys), openMarketSells: round(sells), byOwner: [...owners.values()].sort((a, b) => Math.abs(b.netShares) - Math.abs(a.netShares)) };
+  return { filings, transactions: txs.length, unpricedOpenMarketTransactions, openMarketBuys: round(buys), openMarketSells: round(sells), byOwner: [...owners.values()].sort((a, b) => Math.abs(b.netShares) - Math.abs(a.netShares)) };
 }
 
 // ─── Filing text ─────────────────────────────────────────────────────

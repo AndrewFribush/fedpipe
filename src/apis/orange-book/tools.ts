@@ -28,7 +28,7 @@ export const tools: Tool<any, any>[] = [
     annotations: { title: "Orange Book: Search Drugs", readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     parameters: z.object({
       query: z.string().describe("Trade name or active ingredient (substring) — e.g. 'Ozempic', 'semaglutide', 'atorvastatin'"),
-      limit: z.number().int().max(100).default(25).describe("Max results (default 25)"),
+      limit: z.number().int().min(1).max(100).default(25).describe("Max results (default 25)"),
     }),
     execute: async (args) => {
       const { rows, total } = await searchProducts(args.query, args.limit);
@@ -39,20 +39,24 @@ export const tools: Tool<any, any>[] = [
   {
     name: "orange_book_patents",
     description:
-      "List the patents (and their expiry dates) that protect an FDA-approved drug, by application number — the reference for generic-entry / patent-cliff timing. Use the applNo from orange_book_search.",
+      "List Orange Book patent entries by application, with product numbers, expiration dates and delisting flags. Use the application number from orange_book_search.",
     annotations: { title: "Orange Book: Drug Patents", readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     parameters: z.object({
-      application_number: z.string().describe("Orange Book application number (digits) — e.g. '209637' (from orange_book_search)"),
+      application_number: z.string().describe("Orange Book application number, with optional NDA or ANDA prefix"),
     }),
     execute: async (args) => {
-      const { product, patents } = await patentsForApplication(args.application_number);
+      const { product, products, patents } = await patentsForApplication(args.application_number);
       if (!product && !patents.length) return emptyResponse(`No Orange Book application ${args.application_number}. Find it via orange_book_search.`);
       const label = product ? `${product.tradeName} (${product.ingredient})` : `Application ${args.application_number}`;
       return recordResponse(
-        `${label}: ${patents.length} listed patent(s)`,
+        `${label}: ${patents.length} patent listings across ${products.length} application products. A patent can be listed for multiple products.`,
         {
           product: product ? { tradeName: product.tradeName, ingredient: product.ingredient, applicant: product.applicant, applNo: product.applNo } : null,
+          products: products.map(brief),
           patents: patents.map(p => ({
+            productNo: p.productNo,
+            applicationType: p.applType,
+            delistRequested: p.delistRequested,
             patentNo: p.patentNo,
             expires: p.expires ?? undefined,
             protects: [p.drugSubstance ? "substance" : "", p.drugProduct ? "product" : ""].filter(Boolean).join("+") || undefined,

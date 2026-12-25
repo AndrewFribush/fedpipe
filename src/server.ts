@@ -30,7 +30,8 @@ import { fileURLToPath } from "url";
 import { FastMCP, type Tool, type InputPrompt } from "fastmcp";
 import { z } from "zod";
 import { buildInstructions } from "./server/instructions.js";
-import { strictParams, normalizeArgs, capToolOutput, editDistance } from "./server/hardening.js";
+import { capToolOutput, editDistance } from "./server/hardening.js";
+import { moduleToolParameters, registerResolvers } from "./server/resolvers.js";
 import { buildAnalysisPrompts } from "./server/prompts.js";
 import { executeInSandbox } from "./shared/sandbox.js";
 import { startHttpTransport } from "./shared/transport.js";
@@ -370,16 +371,6 @@ const server = new FastMCP({
 
 // ─── Prompt argument completions ─────────────────────────────────────
 
-const STATE_BY_FIPS: Record<string, string> = {
-  "01": "AL", "02": "AK", "04": "AZ", "05": "AR", "06": "CA", "08": "CO", "09": "CT", "10": "DE",
-  "11": "DC", "12": "FL", "13": "GA", "15": "HI", "16": "ID", "17": "IL", "18": "IN", "19": "IA",
-  "20": "KS", "21": "KY", "22": "LA", "23": "ME", "24": "MD", "25": "MA", "26": "MI", "27": "MN",
-  "28": "MS", "29": "MO", "30": "MT", "31": "NE", "32": "NV", "33": "NH", "34": "NJ", "35": "NM",
-  "36": "NY", "37": "NC", "38": "ND", "39": "OH", "40": "OK", "41": "OR", "42": "PA", "44": "RI",
-  "45": "SC", "46": "SD", "47": "TN", "48": "TX", "49": "UT", "50": "VT", "51": "VA", "53": "WA",
-  "54": "WV", "55": "WI", "56": "WY", "72": "PR",
-};
-
 const US_STATES = ["AL Alabama","AK Alaska","AZ Arizona","AR Arkansas","CA California","CO Colorado","CT Connecticut","DE Delaware","DC District of Columbia","FL Florida","GA Georgia","HI Hawaii","ID Idaho","IL Illinois","IN Indiana","IA Iowa","KS Kansas","KY Kentucky","LA Louisiana","ME Maine","MD Maryland","MA Massachusetts","MI Michigan","MN Minnesota","MS Mississippi","MO Missouri","MT Montana","NE Nebraska","NV Nevada","NH New Hampshire","NJ New Jersey","NM New Mexico","NY New York","NC North Carolina","ND North Dakota","OH Ohio","OK Oklahoma","OR Oregon","PA Pennsylvania","RI Rhode Island","SC South Carolina","SD South Dakota","TN Tennessee","TX Texas","UT Utah","VT Vermont","VA Virginia","WA Washington","WV West Virginia","WI Wisconsin","WY Wyoming"];
 
 /** Attach state-name completion to any prompt argument named "state". */
@@ -423,12 +414,7 @@ function registerModuleTools(mod: ApiModule): void {
       const out = await (t.execute as any)(args, ctx);
       return typeof out === "string" ? capToolOutput(out) : out;
     },
-    // Reject unknown parameters instead of zod's default silent stripping —
-    // a misspelled filter (min_magnitude vs minmagnitude) must error loudly,
-    // not quietly return unfiltered data.
-    parameters: t.parameters instanceof z.ZodObject
-      ? z.preprocess(v => normalizeArgs((t.parameters as z.ZodObject<any>).shape, v), strictParams(t.parameters))
-      : t.parameters,
+    parameters: moduleToolParameters(t.parameters),
     annotations: { ...DEFAULT_TOOL_ANNOTATIONS, ...(t.annotations ?? {}) },
   }));
   server.addTools(annotated as any);
@@ -443,316 +429,7 @@ if (!lazy) for (const mod of activeModules) registerModuleTools(mod);
 
 // ─── clear_cache tool ────────────────────────────────────────────────
 
-server.addTool({
-  name: "resolve_entity",
-  description:
-    "Resolve a company across federal agencies in one call: SEC identity (CIK, tickers, exchange), " +
-    "its corporate PACs (FEC committee IDs), lobbying activity (registrations as client), and federal " +
-    "award activity (USAspending). Returns the identifiers every follow-up tool needs — the starting " +
-    "point for any follow-the-money question. Sources that find nothing are reported as such.",
-  annotations: { title: "Resolve Entity Across Agencies", readOnlyHint: true, idempotentHint: true, openWorldHint: true, destructiveHint: false },
-  parameters: z.object({
-    name: z.string().describe("Company name or stock ticker: 'Boeing', 'PFE', 'Lockheed Martin'"),
-  }),
-  execute: async ({ name }) => {
-    const call = async (tool: string, args: Record<string, unknown>): Promise<any> => {
-      const fn = allToolMap.get(tool);
-      if (!fn) return null;
-      try {
-        // One slow agency must not stall the whole fan-out — cap each
-        // source and report the timeout as that source's error.
-        const out = await Promise.race([
-          (fn as (a: unknown, c: unknown) => Promise<unknown>)(args, { log: { debug() {}, error() {}, info() {}, warn() {} } }),
-          new Promise((_, rej) => setTimeout(() => rej(new Error(`${tool} timed out after 25s`)), 25_000).unref?.()),
-        ]);
-        return JSON.parse(typeof out === "string" ? out : JSON.stringify(out));
-      } catch (e) {
-        return { _error: String((e as Error)?.message ?? e).slice(0, 160) };
-      }
-    };
-
-    const sec = await call("sec_ticker_lookup", { query: name, limit: 3 });
-    const secItems = sec?.data?.items ?? [];
-    const secBest = secItems[0] ?? null;
-    // A ticker input ("PLTR") resolves at SEC to the real company name —
-    // search the other agencies with that, not the literal ticker.
-    const looksLikeTicker = /^[A-Z]{1,5}$/.test(name.trim()) && secBest?.name;
-    const searchName = looksLikeTicker
-      ? String(secBest.name).replace(/[,.]?\s+(INC|CORP|CO|LLC|LP|PLC|LTD|HOLDINGS?|GROUP|COMPANY|TECHNOLOGIES)\.?$/i, "").trim()
-      : name;
-
-    const [fec, lobbyClient, spending, pharma, fdaEvents] = await Promise.all([
-      call("fec_search_committees", { name: searchName, per_page: 5 }),
-      call("lobbying_search", { client_name: searchName, page_size: 3 }),
-      call("usa_spending_by_award", { recipient: searchName, limit: 3 }),
-      call("open_payments_search", { company: searchName, year: "2023", limit: 1 }),
-      call("fda_drug_counts", { count_field: "patient.reaction.reactionmeddrapt.exact", search: `patient.drug.openfda.manufacturer_name:"${searchName.toUpperCase()}"`, limit: 3 }),
-    ]);
-    const fecItems = (fec?.data?.items ?? []).map((c: any) => ({
-      committeeId: c.committeeId, name: c.name, type: c.type, designation: c.designation, state: c.state,
-    }));
-    const lobbyTotal = Number(/(\d[\d,]*) total/.exec(lobbyClient?.summary ?? "")?.[1]?.replace(/,/g, "") ?? (lobbyClient?.data?.total ?? 0));
-    const lobbyItems = (lobbyClient?.data?.items ?? []).map((f: any) => ({
-      registrant: f.registrant, year: f.year, type: f.type, issues: f.issuesLobbied?.slice?.(0, 4),
-    }));
-    const awards = (spending?.data?.items ?? []).map((a: any) => ({
-      recipientName: a.recipientName, awardAmount: a.awardAmount, awardingAgency: a.awardingAgency,
-    }));
-
-    const pharmaHit = (pharma?.data?.items?.length ?? pharma?.data?.rows?.length ?? 0) > 0;
-    const pharmaTotal = Number(/([\d,]+) (?:total|record)/.exec(pharma?.summary ?? "")?.[1]?.replace(/,/g, "") ?? 0);
-    const fdaTop = (fdaEvents?.data?.rows ?? []).map((r: unknown[]) => ({ reaction: r[0], count: r[1] }));
-
-    const found: string[] = [];
-    const notFound: string[] = [];
-    (secBest ? found : notFound).push("SEC");
-    (fecItems.length ? found : notFound).push("FEC");
-    (lobbyItems.length ? found : notFound).push("lobbying");
-    (awards.length ? found : notFound).push("USAspending");
-    if (pharmaHit) found.push("OpenPayments");
-    if (fdaTop.length) found.push("FDA-FAERS");
-
-    return JSON.stringify({
-      summary: `Entity "${name}": found in ${found.join(", ") || "no sources"}` +
-        (notFound.length ? ` — nothing in ${notFound.join(", ")}` : "") +
-        (secBest ? `. SEC: ${secBest.name ?? secBest.title ?? ""} CIK ${secBest.cik}` : ""),
-      dataType: "record",
-      record: {
-        query: name,
-        searchedAs: searchName !== name ? searchName : undefined,
-        sec: secBest ? { matches: secItems } : (sec?._error ? { error: sec._error } : null),
-        fecCommittees: fecItems.length ? fecItems : (fec?._error ? { error: fec._error } : null),
-        lobbying: lobbyItems.length ? { totalFilings: lobbyTotal || undefined, recent: lobbyItems } : (lobbyClient?._error ? { error: lobbyClient._error } : null),
-        federalAwards: awards.length ? awards : (spending?._error ? { error: spending._error } : null),
-        pharma: pharmaHit ? { openPaymentsRecords2023: pharmaTotal || true, detail: `open_payments_by_company / open_payments_top(company='${searchName}')` } : undefined,
-        fdaAdverseEvents: fdaTop.length ? { topReactions: fdaTop, detail: `fda_drug_events(search='patient.drug.openfda.manufacturer_name:\"${searchName.toUpperCase()}\"')` } : undefined,
-        nextSteps: {
-          financials: secBest ? `sec_company_financials(cik='${secBest.cik}')` : undefined,
-          insiders: secBest ? `sec_insider_transactions(cik='${secBest.cik}')` : undefined,
-          pacMoney: fecItems[0] ? `fec_committee_disbursements(committee_id='${fecItems[0].committeeId}', cycle=2026)` : undefined,
-          lobbyingDetail: lobbyItems.length ? `lobbying_search(client_name='${searchName}', filing_year=2026)` : undefined,
-          awardsDetail: awards.length ? `usa_spending_by_award(recipient='${searchName}', limit=25)` : undefined,
-        },
-      },
-    });
-  },
-});
-
-server.addTool({
-  name: "resolve_person",
-  description:
-    "Resolve a federal politician across agencies in one call: FEC candidate identity (candidate ID, " +
-    "office, party, latest fundraising) and their congressional identity (BioGuide ID for bills, votes, " +
-    "and committee lookups). The follow-the-money starting point for people, as resolve_entity is for companies.",
-  annotations: { title: "Resolve Politician Across Agencies", readOnlyHint: true, idempotentHint: true, openWorldHint: true, destructiveHint: false },
-  parameters: z.object({
-    name: z.string().describe("Politician's name: 'Fetterman', 'Katie Britt', 'Ocasio-Cortez'"),
-  }),
-  execute: async ({ name }) => {
-    const call = async (tool: string, args: Record<string, unknown>): Promise<any> => {
-      const fn = allToolMap.get(tool);
-      if (!fn) return null;
-      try {
-        const out = await (fn as (a: unknown, c: unknown) => Promise<unknown>)(args, { log: { debug() {}, error() {}, info() {}, warn() {} } });
-        return JSON.parse(typeof out === "string" ? out : JSON.stringify(out));
-      } catch (e) {
-        return { _error: String((e as Error)?.message ?? e).slice(0, 160) };
-      }
-    };
-
-    const fec = await call("fec_search_candidates", { name, per_page: 5 });
-    const candidates = (fec?.data?.items ?? []).map((c: any) => ({
-      candidateId: c.candidateId, name: c.name, office: c.office, party: c.party,
-      state: c.state, district: c.district, electionYears: c.electionYears?.slice?.(-3),
-      incumbency: c.incumbency, status: c.status,
-    }));
-    const best = candidates[0] ?? null;
-
-    // Congress-side: no name search upstream — pull the state delegation and
-    // match on name tokens.
-    let member: any = null;
-    // A presidential run gives state "US" (Bernie Sanders is P60007168
-    // before he is a senator) — walk the candidate list's real states
-    // until the delegation match lands.
-    const states = [...new Set(candidates.map((c: any) => c.state).filter((s: string) => /^[A-Z]{2}$/.test(s ?? "") && s !== "US"))] as string[];
-    const tokens = name.toLowerCase().split(/[\s,.-]+/).filter((t: string) => t.length > 1);
-    for (const state of states.slice(0, 3)) {
-      const members = await call("congress_search_members", { state, currentMember: true, limit: 100 });
-      member = (members?.data?.items ?? []).find((m: any) =>
-        tokens.every((t: string) => String(m.name ?? "").toLowerCase().includes(t)) ||
-        String(m.name ?? "").toLowerCase().includes(tokens[tokens.length - 1]));
-      if (member) break;
-    }
-
-    // Likely principal campaign committee: committees named for the candidate
-    // with the office-matching type (H/S/P) — makes the contributions
-    // next-step directly executable.
-    let committee: any = null;
-    if (best?.name) {
-      const lastName = String(best.name).split(",")[0].trim();
-      const comms = await call("fec_search_committees", { name: lastName, per_page: 8 });
-      const typeWant = best.office === "House" || best.office === "H" ? "H" : best.office === "Senate" || best.office === "S" ? "S" : "P";
-      const items = comms?.data?.items ?? [];
-      const officeTypeNames: Record<string, RegExp> = { H: /house/i, S: /senate/i, P: /presidential/i };
-      const nameRe = new RegExp(`\\b${lastName.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")}\\b`, "i");
-      const pick = (list: any[]) =>
-        list.find((c: any) => officeTypeNames[typeWant]?.test(String(c.type ?? "")) && nameRe.test(c.name))
-        ?? list.find((c: any) => nameRe.test(c.name) && !/victory|joint/i.test(c.name))
-        ?? null;
-      committee = pick(items);
-      if (!committee) {
-        // Common surnames flood the last-name search — retry with the query as given.
-        const retry = await call("fec_search_committees", { name, per_page: 8 });
-        committee = pick(retry?.data?.items ?? []);
-      }
-      if (committee) committee = { committeeId: committee.committeeId, name: committee.name, type: committee.type };
-    }
-
-    // Latest fundraising for the top candidate match.
-    let money: any = null;
-    if (best?.candidateId) {
-      const fin = await call("fec_candidate_financials", { candidate_id: best.candidateId });
-      // Table envelope: columns + rows, one row per cycle, newest last.
-      const cols: string[] = fin?.data?.columns ?? [];
-      const rows: unknown[][] = fin?.data?.rows ?? [];
-      if (rows.length && !fin?._error) {
-        // Row order varies — pick the cycle with the latest coverage end.
-        const endIdx = cols.indexOf("coverageEnd");
-        const last = [...rows].sort((a, b) => String(a[endIdx] ?? "").localeCompare(String(b[endIdx] ?? "")))[rows.length - 1] as unknown[];
-        const at = (c: string) => last[cols.indexOf(c)] ?? null;
-        money = {
-          receipts: at("receipts"),
-          disbursements: at("disbursements"),
-          cashOnHand: at("cashOnHand"),
-          coverageThrough: at("coverageEnd"),
-        };
-      }
-    }
-
-    const found: string[] = [];
-    const notFound: string[] = [];
-    (best ? found : notFound).push("FEC");
-    (member ? found : notFound).push("Congress");
-
-    return JSON.stringify({
-      summary: `Person "${name}": found in ${found.join(", ") || "no sources"}` +
-        (notFound.length ? ` — nothing in ${notFound.join(", ")}` : "") +
-        (best ? `. FEC: ${best.name} (${best.party?.[0] ?? "?"}-${best.state}, ${best.office})` : "") +
-        (member ? `; BioGuide ${member.bioguideId}` : ""),
-      dataType: "record",
-      record: {
-        query: name,
-        fecCandidates: candidates.length ? candidates : (fec?._error ? { error: fec._error } : null),
-        congressMember: member ? { bioguideId: member.bioguideId, name: member.name, party: member.party, state: member.state } : null,
-        likelyPrincipalCommittee: committee,
-        latestFundraising: money,
-        nextSteps: {
-          fundraisingDetail: best ? `fec_candidate_financials(candidate_id='${best.candidateId}', cycle=<year>)` : undefined,
-          outsideSpending: best ? `fec_outside_spending_by_candidate(candidate_id='${best.candidateId}', cycle=<year>)` : undefined,
-          bills: member ? `congress_member_bills(bioguide_id='${member.bioguideId}')` : undefined,
-          fullBio: member ? `congress_member_details(bioguide_id='${member.bioguideId}')` : undefined,
-          contributions: committee ? `fec_individual_contributions(committee_id='${committee.committeeId}', cycle=2026)` : undefined,
-          committeeMoney: committee ? `fec_committee_financials(committee_id='${committee.committeeId}')` : undefined,
-        },
-      },
-    });
-  },
-});
-
-server.addTool({
-  name: "resolve_place",
-  description:
-    "Resolve a U.S. place across agencies in one call: Census identity (FIPS, ucgid, ready-to-use " +
-    "census_query params), quick demographics (population, income, home value), the QCEW area code for " +
-    "county wage data, and recent FEMA disaster history for its state. Accepts county/city/state names " +
-    "or a 5-digit ZIP. The geographic sibling of resolve_entity and resolve_person.",
-  annotations: { title: "Resolve Place Across Agencies", readOnlyHint: true, idempotentHint: true, openWorldHint: true, destructiveHint: false },
-  parameters: z.object({
-    name: z.string().describe("Place: 'Deschutes County, OR', 'Pittsburgh, PA', 'Vermont', or a ZIP like '96813'"),
-  }),
-  execute: async ({ name }) => {
-    const call = async (tool: string, args: Record<string, unknown>): Promise<any> => {
-      const fn = allToolMap.get(tool);
-      if (!fn) return null;
-      try {
-        const out = await (fn as (a: unknown, c: unknown) => Promise<unknown>)(args, { log: { debug() {}, error() {}, info() {}, warn() {} } });
-        return JSON.parse(typeof out === "string" ? out : JSON.stringify(out));
-      } catch (e) {
-        return { _error: String((e as Error)?.message ?? e).slice(0, 160) };
-      }
-    };
-
-    const geo = await call("census_resolve_geography", { name, limit: 12 });
-    let matches: any[] = geo?.data?.items ?? [];
-    if (!matches.length) {
-      return JSON.stringify({ summary: `No Census geography matched "${name}". Try 'City, ST', 'X County, ST', a state, or a 5-digit ZIP.`, dataType: "empty", data: null });
-    }
-    // Bare-name queries ("Portland") match dozens of places in upstream
-    // (alphabetical) order — rank the candidates by population so the
-    // Oregon city outranks the Pennsylvania borough.
-    if (matches.length > 1 && matches.every((m: any) => m.ucgid)) {
-      const pops = await call("census_query", {
-        dataset: "2023/acs/acs5", variables: "B01001_001E",
-        ucgid: matches.map((m: any) => m.ucgid).join(","),
-      });
-      const pcols: string[] = pops?.data?.columns ?? [];
-      const gi = pcols.indexOf("ucgid"), pi = pcols.indexOf("B01001_001E");
-      if (gi >= 0 && pi >= 0) {
-        const popBy = new Map<unknown, number>((pops?.data?.rows ?? []).map((r: unknown[]) => [r[gi], Number(r[pi]) || 0]));
-        matches = [...matches].sort((a, b) => (popBy.get(b.ucgid) ?? 0) - (popBy.get(a.ucgid) ?? 0));
-      }
-    }
-    const match = matches[0];
-
-    const [demo, fema] = await Promise.all([
-      call("census_query", {
-        dataset: "2023/acs/acs5",
-        variables: "B01001_001E,B19013_001E,B25077_001E",
-        ...(match.ucgid ? { ucgid: match.ucgid } : { for_geo: match.forGeo, ...(match.inGeo ? { in_geo: match.inGeo } : {}) }),
-      }),
-      match.fips?.state
-        ? call("fema_disaster_declarations", { state: STATE_BY_FIPS[match.fips.state] ?? "", top: 3 })
-        : Promise.resolve(null),
-    ]);
-
-    const row = demo?.data?.rows?.[0] ?? null;
-    const cols = demo?.data?.columns ?? [];
-    const at = (v: string) => (row ? row[cols.indexOf(v)] : null);
-    const qcewArea = match.level === "county" ? `${match.fips.state}${match.fips.county}`
-      : match.level === "state" ? `${match.fips.state}000`
-      : match.level === "zcta" ? null : null;
-    const disasters = (fema?.data?.rows ?? []).map((r: unknown[]) => {
-      const fcols = fema?.data?.columns ?? [];
-      return { title: r[fcols.indexOf("declarationTitle")], type: r[fcols.indexOf("incidentType")], date: String(r[fcols.indexOf("declarationDate")] ?? "").slice(0, 10) };
-    });
-
-    // A bare city name ("Springfield") matches dozens of places — say so
-    // loudly instead of silently answering for whichever ranked first.
-    const others = matches.slice(1, 4);
-    const ambiguous = others.length > 0 && !/,|\d{5}/.test(name.trim());
-
-    return JSON.stringify({
-      summary: `${match.name} — ${match.level}, GEOID ${match.geoid}` +
-        (at("B01001_001E") ? `. Population ${Number(at("B01001_001E")).toLocaleString()}, median income $${Number(at("B19013_001E")).toLocaleString()}, median home $${Number(at("B25077_001E")).toLocaleString()}` : "") +
-        (ambiguous ? `. AMBIGUOUS: "${name}" also matches ${others.map((m: any) => m.name).join("; ")} — add a state ('${name.trim()}, ST') to pin it` : ""),
-      dataType: "record",
-      record: {
-        query: name,
-        census: { level: match.level, name: match.name, geoid: match.geoid, fips: match.fips, forGeo: match.forGeo, inGeo: match.inGeo, ucgid: match.ucgid },
-        demographics: row ? { population: at("B01001_001E"), medianHouseholdIncome: at("B19013_001E"), medianHomeValue: at("B25077_001E"), source: "ACS 2023 5-year" } : (demo?._error ? { error: demo._error } : null),
-        qcewArea,
-        recentStateDisasters: disasters.length ? disasters : undefined,
-        otherMatches: others.map((m: any) => ({ level: m.level, name: m.name, geoid: m.geoid })),
-        nextSteps: {
-          moreDemographics: `census_query(dataset='2023/acs/acs5', variables='...', ${match.ucgid ? `ucgid='${match.ucgid}'` : `for_geo='${match.forGeo}'${match.inGeo ? `, in_geo='${match.inGeo}'` : ""}`})`,
-          wages: qcewArea ? `bls_county_wages(area='${qcewArea}', year=2024, quarter='a')` : undefined,
-          disasters: match.fips?.state ? `fema_disaster_declarations(state='${STATE_BY_FIPS[match.fips.state] ?? "??"}', top=20)` : undefined,
-          healthIndicators: match.level === "county" ? `cdc_places_health(state='${STATE_BY_FIPS[match.fips.state] ?? "??"}')` : undefined,
-        },
-      },
-    });
-  },
-});
+registerResolvers(server, name => allToolMap.get(name));
 
 server.addTool({
   name: "find_tools",
@@ -935,10 +612,10 @@ const TOOL_ALIASES: Record<string, string> = {
 // Build a lookup map of every tool in the catalog for code_mode + the
 // resolvers to call — deliberately the full MODULES set, not just what's
 // registered, so code_mode and resolve_* work without a prior load_modules.
-const allToolMap = new Map<string, (args: Record<string, unknown>) => Promise<unknown>>();
+const allToolMap = new Map<string, Tool<any, any>>();
 for (const mod of MODULES) {
   for (const tool of mod.tools) {
-    allToolMap.set(tool.name, (tool as any).execute);
+    allToolMap.set(tool.name, tool);
   }
 }
 
@@ -980,7 +657,7 @@ server.addTool({
   execute: async ({ tool: toolName, tool_args: toolArgs, code }, { reportProgress }) => {
     // Resolve any deprecated alias to the current canonical name
     const resolvedName = TOOL_ALIASES[toolName] ?? toolName;
-    const toolFn = allToolMap.get(resolvedName);
+    const toolFn = allToolMap.get(resolvedName)?.execute as ((args: Record<string, unknown>) => Promise<unknown>) | undefined;
     if (!toolFn) {
       const names = [...allToolMap.keys()];
       const norm = (x: string) => x.toLowerCase().replace(/[^a-z0-9]/g, "");

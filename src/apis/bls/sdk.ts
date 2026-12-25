@@ -111,10 +111,16 @@ const num = (v: string | undefined): number | null =>
  * QCEW area profile: employment, wages, establishments for one area
  * (county FIPS, state, MSA, or US), optionally filtered to an industry.
  */
-export async function getQcewArea(opts: {
+interface QcewAreaOptions {
   area: string; year: number; quarter?: number | "a";
   industry?: string; ownCode?: string; limit?: number;
-}): Promise<QcewRow[]> {
+}
+
+export async function getQcewArea(opts: QcewAreaOptions): Promise<QcewRow[]> {
+  return (await queryQcewArea(opts)).rows;
+}
+
+export async function queryQcewArea(opts: QcewAreaOptions): Promise<QcewResult> {
   const area = normalizeQcewArea(opts.area);
   const qtr = opts.quarter ?? 1;
   const raw = await qcewApi.getText(`/${opts.year}/${qtr}/area/${area}.csv`);
@@ -122,22 +128,35 @@ export async function getQcewArea(opts: {
   if (opts.industry) rows = rows.filter(r => r.industry_code === opts.industry);
   if (opts.ownCode) rows = rows.filter(r => r.own_code === opts.ownCode);
   else if (!opts.industry) rows = rows.filter(r => r.own_code === "0" || r.own_code === "5");
-  return rows.slice(0, opts.limit ?? 100).map(normalizeQcewRow) as QcewRow[];
+  return rankQcewRows(rows, opts.limit ?? 100);
+}
+
+interface QcewResult { rows: QcewRow[]; total: number }
+
+function rankQcewRows(raw: Record<string, string>[], limit: number): QcewResult {
+  const rows = raw.map(normalizeQcewRow);
+  rows.sort((a, b) => (b.employment ?? -1) - (a.employment ?? -1));
+  return { rows: rows.slice(0, limit), total: rows.length };
 }
 
 /** Annual files name their columns differently — normalize both layouts. */
-function normalizeQcewRow(r: Record<string, string>): Record<string, unknown> {
+function normalizeQcewRow(r: Record<string, string>): QcewRow {
   const annual = "annual_avg_emplvl" in r;
+  const published = (value: string | undefined) => r.disclosure_code?.trim() ? null : num(value);
+  const publishedLq = (value: string | undefined) => r.lq_disclosure_code?.trim() ? null : num(value);
+  const publishedYoy = (value: string | undefined) => r.oty_disclosure_code?.trim() ? null : num(value);
   return {
     ...r,
+    area_fips: r.area_fips, own_code: r.own_code, industry_code: r.industry_code, agglvl_code: r.agglvl_code,
+    year: r.year, qtr: r.qtr,
     qtrly_estabs: num(annual ? r.annual_avg_estabs : r.qtrly_estabs),
-    employment: num(annual ? r.annual_avg_emplvl : r.month3_emplvl),
-    total_wages: num(annual ? r.total_annual_wages : r.total_qtrly_wages),
-    avg_pay: num(annual ? r.avg_annual_pay : r.avg_wkly_wage),
+    employment: published(annual ? r.annual_avg_emplvl : r.month3_emplvl),
+    total_wages: published(annual ? r.total_annual_wages : r.total_qtrly_wages),
+    avg_pay: published(annual ? r.avg_annual_pay : r.avg_wkly_wage),
     pay_basis: annual ? "annual" : "weekly",
-    lq_avg_pay: num(annual ? r.lq_avg_annual_pay : r.lq_avg_wkly_wage),
-    oty_employment_pct_chg: num(annual ? r.oty_annual_avg_emplvl_pct_chg : r.oty_month3_emplvl_pct_chg),
-    oty_avg_pay_pct_chg: num(annual ? r.oty_avg_annual_pay_pct_chg : r.oty_avg_wkly_wage_pct_chg),
+    lq_avg_pay: published(annual ? r.lq_avg_annual_pay : r.lq_avg_wkly_wage),
+    oty_employment_pct_chg: publishedYoy(annual ? r.oty_annual_avg_emplvl_pct_chg : r.oty_month3_emplvl_pct_chg),
+    oty_avg_pay_pct_chg: publishedYoy(annual ? r.oty_avg_annual_pay_pct_chg : r.oty_avg_wkly_wage_pct_chg),
   };
 }
 
@@ -145,10 +164,16 @@ function normalizeQcewRow(r: Record<string, string>): Record<string, unknown> {
  * QCEW industry slice: one NAICS industry across all areas — filter by state
  * to compare its counties.
  */
-export async function getQcewIndustry(opts: {
+interface QcewIndustryOptions {
   industry: string; year: number; quarter?: number | "a";
   state?: string; ownCode?: string; limit?: number;
-}): Promise<QcewRow[]> {
+}
+
+export async function getQcewIndustry(opts: QcewIndustryOptions): Promise<QcewRow[]> {
+  return (await queryQcewIndustry(opts)).rows;
+}
+
+export async function queryQcewIndustry(opts: QcewIndustryOptions): Promise<QcewResult> {
   const qtr = opts.quarter ?? 1;
   const raw = await qcewApi.getText(`/${opts.year}/${qtr}/industry/${opts.industry}.csv`);
   let rows = parseCsv(raw);
@@ -157,7 +182,7 @@ export async function getQcewIndustry(opts: {
     rows = rows.filter(r => r.area_fips.startsWith(st));
   }
   rows = rows.filter(r => r.own_code === (opts.ownCode ?? "5"));
-  return rows.slice(0, opts.limit ?? 100).map(normalizeQcewRow) as QcewRow[];
+  return rankQcewRows(rows, opts.limit ?? 100);
 }
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -294,6 +319,7 @@ export async function getSeriesData(
   seriesIds: string[],
   opts: { startYear?: number; endYear?: number } = {},
 ): Promise<BlsResponse> {
+  if (seriesIds.length > 50) throw new Error("BLS accepts at most 50 series per request.");
   const body: Record<string, unknown> = {
     seriesid: seriesIds,
   };

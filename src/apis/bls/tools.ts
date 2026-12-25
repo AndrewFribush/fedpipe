@@ -12,74 +12,56 @@ import {
   cpiSeries,
   industrySeries,
   type BlsSeries,
-  getQcewArea,
-  getQcewIndustry,
+  queryQcewArea,
+  queryQcewIndustry,
 } from "./sdk.js";
 import { tableResponse, listResponse, emptyResponse } from "../../shared/response.js";
 
-function summarizeSeriesData(s: BlsSeries) {
-  const obs = s.data.map(d => ({
-    period: `${d.year}-${d.period}`,
-    periodName: d.periodName,
-    year: Number(d.year),
-    value: Number(d.value) || null,
-    pctChange12Mo: d.calculations?.pct_changes?.["12"] ? Number(d.calculations.pct_changes["12"]) : null,
-  }));
+function observationNumber(value: string | number | undefined): number | null {
+  if (value == null || String(value).trim() === "") return null;
+  const result = Number(value);
+  return Number.isFinite(result) ? result : null;
+}
+
+function monthlyComparison(series: BlsSeries) {
+  const monthly = series.data.filter(d => /^M(?:0[1-9]|1[0-2])$/.test(d.period));
+  const [latest] = monthly.sort((a, b) => Number(b.year) - Number(a.year) || b.period.localeCompare(a.period));
+  const previous = latest && monthly.find(d => d.period === latest.period && Number(d.year) === Number(latest.year) - 1);
   return {
-    seriesId: s.seriesID,
-    observations: s.data.length,
-    data: obs,
+    period: latest ? `${latest.year}-${latest.period}` : null,
+    periodName: latest?.periodName ?? null,
+    year: latest ? Number(latest.year) : null,
+    value: observationNumber(latest?.value),
+    previousValue: observationNumber(previous?.value),
+    reportedChange: observationNumber(latest?.calculations?.pct_changes?.["12"]),
   };
 }
 
 function computeYoy(s: BlsSeries, labels: Record<string, string>) {
-  const label = labels[s.seriesID] ?? s.seriesID;
-  const latest = s.data[0];
-  if (!latest) return { seriesId: s.seriesID, label, value: null, period: null, year: null, yoyPercent: null };
-
-  const yearAgo = s.data.find(
-    d => d.period === latest.period && d.year === String(Number(latest.year) - 1),
-  );
-  let yoy: number | null = null;
-  if (yearAgo) {
-    yoy = Number(((Number(latest.value) - Number(yearAgo.value)) / Number(yearAgo.value) * 100).toFixed(1));
-  } else if (latest.calculations?.pct_changes?.["12"]) {
-    yoy = Number(latest.calculations.pct_changes["12"]);
-  }
-
-  return {
-    seriesId: s.seriesID,
-    label,
-    value: Number(latest.value) || null,
-    period: `${latest.year}-${latest.period}`,
-    periodName: latest.periodName ?? null,
-    year: Number(latest.year),
-    yoyPercent: yoy,
-  };
+  const { value, previousValue, reportedChange, ...period } = monthlyComparison(s);
+  const yoyPercent = value != null && previousValue != null && previousValue !== 0
+    ? Number(((value - previousValue) / previousValue * 100).toFixed(1))
+    : reportedChange;
+  return { seriesId: s.seriesID, label: labels[s.seriesID] ?? s.seriesID, value, ...period, yoyPercent };
 }
 
 function computeEmploymentYoy(s: BlsSeries, labels: Record<string, string>) {
-  const label = labels[s.seriesID] ?? s.seriesID;
-  const latest = s.data[0];
-  if (!latest) return { seriesId: s.seriesID, label, valueThousands: null, period: null, year: null, yoyChangeThousands: null };
+  const { value, previousValue, reportedChange: _reportedChange, ...period } = monthlyComparison(s);
+  const yoyChangeThousands = value != null && previousValue != null ? Number((value - previousValue).toFixed(3)) : null;
+  return { seriesId: s.seriesID, label: labels[s.seriesID] ?? s.seriesID, valueThousands: value, ...period, yoyChangeThousands };
+}
 
-  const yearAgo = s.data.find(
-    d => d.period === latest.period && d.year === String(Number(latest.year) - 1),
-  );
-  let yoyDiff: number | null = null;
-  if (latest && yearAgo) {
-    yoyDiff = Number((Number(latest.value) - Number(yearAgo.value)).toFixed(0));
-  }
+function seriesWindow(start: number | undefined, end: number | undefined, defaultYears: number) {
+  const endYear = end ?? new Date().getUTCFullYear();
+  const startYear = start ?? endYear - defaultYears;
+  if (startYear > endYear) throw new Error("BLS start_year must be on or before end_year.");
+  return { startYear, endYear };
+}
 
-  return {
-    seriesId: s.seriesID,
-    label,
-    valueThousands: Number(latest.value) || null,
-    period: `${latest.year}-${latest.period}`,
-    periodName: latest.periodName ?? null,
-    year: Number(latest.year),
-    yoyChangeThousands: yoyDiff,
-  };
+function missingSeries(ids: string[], series: BlsSeries[]): string {
+  const available = new Set(series.filter(s => s.data?.length).map(s => s.seriesID));
+  const missing = ids.filter(id => !available.has(id));
+  return missing.length ? ` No observations returned for ${missing.join(", ")}.` : "";
 }
 
 export const tools: Tool<any, any>[] = [
@@ -105,19 +87,14 @@ export const tools: Tool<any, any>[] = [
       end_year: z.number().int().optional().describe("End year (default: current year)"),
     }),
     execute: async ({ series_ids, start_year, end_year }) => {
-      const ids = series_ids.split(",").map((s: string) => s.trim()).filter(Boolean);
+      const ids = [...new Set<string>(series_ids.split(",").map((s: string) => s.trim()).filter(Boolean))];
       if (!ids.length) return emptyResponse("No series IDs provided.");
 
-      const defaultStart = new Date().getFullYear() - 3;
-      const data = await getSeriesData(ids, {
-        startYear: start_year ?? defaultStart,
-        endYear: end_year ?? new Date().getFullYear(),
-      });
-
+      const window = seriesWindow(start_year, end_year, 3);
+      const data = await getSeriesData(ids, window);
       const series = data.Results?.series ?? [];
-      if (!series.length) return emptyResponse("No data returned from BLS.");
-
-      const messages = data.message?.length ? data.message.join("; ") : null;
+      const messages = data.message?.join(", ");
+      const coverage = `${window.startYear} to ${window.endYear}.${missingSeries(ids, series)}${messages ? ` ${messages}` : ""}`;
       // Each series becomes a separate table with period+value columns
       const allObs = series.flatMap(s =>
         s.data.map(d => ({
@@ -125,16 +102,16 @@ export const tools: Tool<any, any>[] = [
           period: `${d.year}-${d.period}`,
           periodName: d.periodName,
           year: Number(d.year),
-          value: Number(d.value) || null,
-          pctChange12Mo: d.calculations?.pct_changes?.["12"] ? Number(d.calculations.pct_changes["12"]) : null,
+          value: observationNumber(d.value),
+          pctChange12Mo: observationNumber(d.calculations?.pct_changes?.["12"]),
         }))
       );
       return tableResponse(
-        `BLS data: ${series.length} series returned${messages ? ` (${messages})` : ""}`,
+        `BLS data: ${allObs.length} observations for ${coverage}`,
         {
           rows: allObs,
           columns: ["seriesId", "period", "periodName", "year", "value", "pctChange12Mo"],
-          meta: messages ? { notes: messages } : undefined,
+          meta: { ...window, notes: messages, units: "Units are specific to each series. CES employment levels are in thousands of jobs." },
         },
       );
     },
@@ -189,18 +166,15 @@ export const tools: Tool<any, any>[] = [
       end_year: z.number().int().optional().describe("End year (default: current year)"),
     }),
     execute: async ({ start_year, end_year }) => {
-      const defaultStart = new Date().getFullYear() - 2;
-      const data = await getSeriesData(Object.keys(cpiSeries), {
-        startYear: start_year ?? defaultStart,
-        endYear: end_year ?? new Date().getFullYear(),
-      });
-
-      const series = data.Results?.series;
-      if (!series?.length) return emptyResponse("No CPI data returned.");
-
+      const window = seriesWindow(start_year, end_year, 2);
+      const ids = Object.keys(cpiSeries);
+      const data = await getSeriesData(ids, window);
+      const series = data.Results?.series ?? [];
+      const coverage = `${window.startYear} to ${window.endYear}.${missingSeries(ids, series)}`;
+      if (!series.some(s => s.data.length)) return emptyResponse(`No cpi inflation breakdown observations for ${coverage}`);
       const components = series.map(s => computeYoy(s, cpiSeries as Record<string, string>));
       return tableResponse(
-        `CPI inflation breakdown: ${components.length} components with latest values and YoY change`,
+        `CPI inflation breakdown: ${components.length} components with latest monthly values and YoY change. ${coverage}`,
         {
           rows: components,
           columns: ["seriesId", "label", "value", "period", "periodName", "year", "yoyPercent"],
@@ -220,18 +194,15 @@ export const tools: Tool<any, any>[] = [
       end_year: z.number().int().optional().describe("End year (default: current year)"),
     }),
     execute: async ({ start_year, end_year }) => {
-      const defaultStart = new Date().getFullYear() - 3;
-      const data = await getSeriesData(Object.keys(industrySeries), {
-        startYear: start_year ?? defaultStart,
-        endYear: end_year ?? new Date().getFullYear(),
-      });
-
-      const series = data.Results?.series;
-      if (!series?.length) return emptyResponse("No employment data returned.");
-
+      const window = seriesWindow(start_year, end_year, 3);
+      const ids = Object.keys(industrySeries);
+      const data = await getSeriesData(ids, window);
+      const series = data.Results?.series ?? [];
+      const coverage = `${window.startYear} to ${window.endYear}.${missingSeries(ids, series)}`;
+      if (!series.some(s => s.data.length)) return emptyResponse(`No employment by industry observations for ${coverage}`);
       const industries = series.map(s => computeEmploymentYoy(s, industrySeries as Record<string, string>));
       return tableResponse(
-        `Employment by industry: ${industries.length} sectors with latest values (thousands) and YoY change`,
+        `Employment by industry: ${industries.length} sectors with latest monthly values and YoY change (thousands of jobs). ${coverage}`,
         {
           rows: industries,
           columns: ["seriesId", "label", "valueThousands", "period", "periodName", "year", "yoyChangeThousands"],
@@ -253,14 +224,17 @@ export const tools: Tool<any, any>[] = [
       quarter: z.union([z.number().int().min(1).max(4), z.literal("a")]).optional().describe("Quarter 1-4, or 'a' for annual averages (default 1)"),
       industry_code: z.string().optional().describe("NAICS code filter ('10' = total all industries). Omit for the area's industry breakdown."),
       own_code: z.string().optional().describe("Ownership: '0' total, '5' private, '1' federal, '2' state, '3' local government"),
-      limit: z.number().int().max(500).default(100).describe("Max rows (default 100)"),
+      limit: z.number().int().min(1).max(500).default(100).describe("Max rows (default 100)"),
     }),
     execute: async ({ area, year, quarter, industry_code, own_code, limit }) => {
-      const rows = await getQcewArea({ area, year, quarter, industry: industry_code, ownCode: own_code, limit });
-      if (!rows.length) return emptyResponse(`No QCEW data for area ${area}, ${year} Q${quarter ?? 1}. County FIPS must be 5 digits; recent quarters publish ~5 months after they end.`);
+      const period = quarter === "a" ? `${year} annual` : `${year} Q${quarter ?? 1}`;
+      const ownership = own_code ? `ownership ${own_code}` : industry_code ? "all available ownership codes" : "total and private ownership";
+      const scope = `${period}, ${ownership}${industry_code ? `, industry ${industry_code}` : ""}`;
+      const { rows, total } = await queryQcewArea({ area, year, quarter, industry: industry_code, ownCode: own_code, limit });
+      if (!rows.length) return emptyResponse(`No QCEW data for area ${area}, ${scope}. County FIPS must be 5 digits; recent quarters publish ~5 months after they end.`);
       return tableResponse(
-        `QCEW ${area} ${year} Q${quarter ?? 1}: ${rows.length} rows (employment, wages by industry/ownership)`,
-        { rows: rows as unknown as Record<string, unknown>[], columns: ["area_fips", "own_code", "industry_code", "qtrly_estabs", "employment", "total_wages", "avg_pay", "pay_basis", "oty_employment_pct_chg", "oty_avg_pay_pct_chg"] },
+        `QCEW ${area} ${scope}: showing ${rows.length} of ${total} matching rows by employment (jobs), highest first. Industry and ownership totals can overlap.`,
+        { rows, total, columns: ["area_fips", "own_code", "industry_code", "qtrly_estabs", "employment", "total_wages", "avg_pay", "pay_basis", "oty_employment_pct_chg", "oty_avg_pay_pct_chg"] },
       );
     },
   },
@@ -277,14 +251,17 @@ export const tools: Tool<any, any>[] = [
       quarter: z.union([z.number().int().min(1).max(4), z.literal("a")]).optional().describe("Quarter 1-4 or 'a' annual (default 1)"),
       state: z.string().optional().describe("Restrict to a state (2-letter code) — otherwise national list"),
       own_code: z.string().optional().describe("Ownership code (default '5' private)"),
-      limit: z.number().int().max(500).default(100).describe("Max rows (default 100)"),
+      limit: z.number().int().min(1).max(500).default(100).describe("Max rows (default 100)"),
     }),
     execute: async ({ industry_code, year, quarter, state, own_code, limit }) => {
-      const rows = await getQcewIndustry({ industry: industry_code, year, quarter, state, ownCode: own_code, limit });
-      if (!rows.length) return emptyResponse(`No QCEW data for industry ${industry_code}, ${year} Q${quarter ?? 1}${state ? ` in ${state}` : ""}.`);
+      const period = quarter === "a" ? `${year} annual` : `${year} Q${quarter ?? 1}`;
+      const ownership = !own_code || own_code === "5" ? "private ownership" : `ownership ${own_code}`;
+      const scope = `${period}${state ? ` in ${state}` : ""}, ${ownership}`;
+      const { rows, total } = await queryQcewIndustry({ industry: industry_code, year, quarter, state, ownCode: own_code, limit });
+      if (!rows.length) return emptyResponse(`No QCEW data for industry ${industry_code}, ${scope}.`);
       return tableResponse(
-        `QCEW industry ${industry_code} ${year} Q${quarter ?? 1}${state ? ` — ${state}` : ""}: ${rows.length} areas`,
-        { rows: rows as unknown as Record<string, unknown>[], columns: ["area_fips", "agglvl_code", "qtrly_estabs", "employment", "total_wages", "avg_pay", "pay_basis", "lq_avg_pay", "oty_avg_pay_pct_chg"] },
+        `QCEW industry ${industry_code} ${scope}: showing ${rows.length} of ${total} matching areas by employment (jobs), highest first. State and county rows can overlap.`,
+        { rows, total, columns: ["area_fips", "agglvl_code", "qtrly_estabs", "employment", "total_wages", "avg_pay", "pay_basis", "lq_avg_pay", "oty_avg_pay_pct_chg"] },
       );
     },
   },

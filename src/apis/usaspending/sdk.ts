@@ -29,8 +29,12 @@ const api = createClient({
 /** Award. */
 export interface Award {
   recipientName: string | null;
-  awardAmount: number;
-  totalOutlays: number;
+  awardId: string | null;
+  awardAmount: number | null;
+  totalOutlays: number | null;
+  loanValue?: number | null;
+  subsidyCost?: number | null;
+  descriptionTruncated?: boolean;
   awardingAgency: string | null;
   awardType: string | null;
   description: string | null;
@@ -45,40 +49,47 @@ export interface AwardSearchResult {
   total: number;
   /** Whether another page of results exists. */
   hasNext: boolean;
+  awardType: string;
+  period: { start_date: string; end_date: string };
+  page: number;
   awards: Award[];
 }
 
 /** Category Item. */
 export interface CategoryItem {
   name: string | null;
-  amount: number;
+  amount: number | null;
 }
 
 /** State Spending Detail. */
 export interface StateSpendingDetail {
+  fiscalYear: number;
+  populationYear: number | null;
+  medianHouseholdIncomeYear: number | null;
   name: string | null;
-  totalAwards: number;
-  totalFaceValueLoans: number;
-  awardCount: number;
-  population: number;
-  perCapita: number;
-  medianHouseholdIncome: number;
+  totalAwards: number | null;
+  totalFaceValueLoans: number | null;
+  awardCount: number | null;
+  population: number | null;
+  perCapita: number | null;
+  medianHouseholdIncome: number | null;
 }
 
 /** State Spending Summary. */
 export interface StateSpendingSummary {
   name: string | null;
   amount: number;
-  perCapita: number;
-  population: number;
+  perCapita: number | null;
+  population: number | null;
 }
 
 /** Spending Period. */
 export interface SpendingPeriod {
   fiscalYear: number | null;
+  calendarYear?: number | null;
   month: number | null;
   quarter: number | null;
-  amount: number;
+  amount: number | null;
 }
 
 /** Agency Overview. */
@@ -90,6 +101,7 @@ export interface AgencyOverview {
   website: string | null;
   totalBudgetaryResources: number | null;
   obligationsIncurred: number | null;
+  budgetStatus?: string;
 }
 
 // ─── Reference Data ──────────────────────────────────────────────────
@@ -143,7 +155,8 @@ export const stateFips = {
 
 /** Get the current federal fiscal year (Oct 1 – Sep 30). */
 export function currentFiscalYear(): number {
-  return new Date().getMonth() >= 9 ? new Date().getFullYear() + 1 : new Date().getFullYear();
+  const now = new Date();
+  return now.getUTCFullYear() + Number(now.getUTCMonth() >= 9);
 }
 
 /** Resolve an award_type string to API codes. */
@@ -154,6 +167,27 @@ export function resolveAwardTypeCodes(awardType: string): string[] {
 
 function buildFiscalYearPeriod(fy: number): { start_date: string; end_date: string }[] {
   return [{ start_date: `${fy - 1}-10-01`, end_date: `${fy}-09-30` }];
+}
+
+function numeric(value: unknown): number | null {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
+  const result = Number(value);
+  return Number.isFinite(result) ? result : null;
+}
+
+function calendarDay(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function dateWindow(start_date: string, end_date: string) {
+  for (const date of [start_date, end_date]) {
+    const parsed = new Date(date);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(parsed.getTime()) || calendarDay(parsed) !== date) {
+      throw new Error("USAspending dates must be valid YYYY-MM-DD values.");
+    }
+  }
+  if (start_date > end_date) throw new Error("USAspending start date must be on or before its end date.");
+  return { start_date, end_date };
 }
 
 // ─── Public API ──────────────────────────────────────────────────────
@@ -178,31 +212,35 @@ export async function searchAwards(params: {
   if (params.keyword) filters.keywords = [params.keyword];
   // award_type_codes is required by the API and must all come from ONE group
   // (mixing e.g. contracts + grants returns HTTP 422) — default to contracts
-  filters.award_type_codes = resolveAwardTypeCodes(params.awardType || "contracts");
+  const awardType = params.awardType?.trim().toLowerCase() || "contracts";
+  const codes = resolveAwardTypeCodes(awardType);
+  filters.award_type_codes = codes;
   if (params.agency) filters.agencies = [{ type: "awarding", tier: "toptier", name: params.agency }];
   if (params.recipient) filters.recipient_search_text = [params.recipient];
   if (params.state) filters.place_of_performance_locations = [{ country: "USA", state: params.state.toUpperCase() }];
 
   // Date range — API minimum is 2007-10-01
   const fy = currentFiscalYear();
-  let start = params.startDate || `${fy - 1}-10-01`;
-  if (start < "2007-10-01") start = "2007-10-01";
-  filters.time_period = [{ start_date: start, end_date: params.endDate || new Date().toISOString().split("T")[0] }];
+  const requestedPeriod = dateWindow(params.startDate || `${fy - 1}-10-01`, params.endDate || calendarDay(new Date()));
+  const period = dateWindow(requestedPeriod.start_date < "2007-10-01" ? "2007-10-01" : requestedPeriod.start_date, requestedPeriod.end_date);
+  filters.time_period = [period];
 
   if (params.minAmount !== undefined || params.maxAmount !== undefined) {
     filters.award_amounts = [{ lower_bound: params.minAmount, upper_bound: params.maxAmount }];
   }
 
-  const isLoan = params.awardType && ["loans", "07", "08"].includes(params.awardType.toLowerCase().trim());
+  const isLoan = codes.length > 0 && codes.every(code => awardTypes.loans.includes(code));
+  const page = params.page ?? 1;
   const body: Record<string, unknown> = {
     filters,
     fields: [
-      "Award ID", "Recipient Name", "Awarding Agency", "Award Amount",
+      "Award ID", "Recipient Name", "Awarding Agency",
+      ...(isLoan ? ["Loan Value", "Subsidy Cost"] : ["Award Amount"]),
       "Total Outlays", "Description", "Start Date", "End Date",
       "Award Type", "recipient_id", "Place of Performance State Code",
     ],
     limit: params.limit || 25,
-    page: params.page || 1,
+    page,
     sort: params.sortField || (isLoan ? "Loan Value" : "Award Amount"),
     order: "desc",
   };
@@ -214,14 +252,18 @@ export async function searchAwards(params: {
   // spending_by_award does not return a total count — only hasNext for pagination
   return {
     total: res.page_metadata?.total ?? res.results?.length ?? 0,
+    awardType, period, page,
     hasNext: res.page_metadata?.hasNext ?? false,
     awards: (res.results ?? []).map(r => ({
       recipientName: (r["Recipient Name"] as string) || null,
-      awardAmount: Number(r["Award Amount"] || 0),
-      totalOutlays: Number(r["Total Outlays"] || 0),
+      awardId: (r["Award ID"] as string) || null,
+      awardAmount: numeric(r["Award Amount"]),
+      totalOutlays: numeric(r["Total Outlays"]),
+      ...(isLoan ? { loanValue: numeric(r["Loan Value"]), subsidyCost: numeric(r["Subsidy Cost"]) } : {}),
       awardingAgency: (r["Awarding Agency"] as string) || null,
       awardType: (r["Award Type"] as string) || null,
-      description: r["Description"] ? String(r["Description"]).substring(0, 300) : null,
+      description: r["Description"] ? String(r["Description"]).slice(0, 300) : null,
+      descriptionTruncated: r["Description"] && String(r["Description"]).length > 300 ? true : undefined,
       startDate: (r["Start Date"] as string) || null,
       endDate: (r["End Date"] as string) || null,
       state: (r["Place of Performance State Code"] as string) || null,
@@ -230,13 +272,20 @@ export async function searchAwards(params: {
 }
 
 /** Get federal spending broken down by awarding agency. */
-export async function spendingByAgency(params: {
+interface AgencySpendingOptions {
   fiscalYear?: number;
   state?: string;
   keyword?: string;
   awardType?: string;
   limit?: number;
-}): Promise<CategoryItem[]> {
+  page?: number;
+}
+
+export async function spendingByAgency(params: AgencySpendingOptions): Promise<CategoryItem[]> {
+  return (await queryAgencySpending(params)).items;
+}
+
+export async function queryAgencySpending(params: AgencySpendingOptions) {
   const fy = params.fiscalYear || currentFiscalYear();
   const filters: Record<string, unknown> = { time_period: buildFiscalYearPeriod(fy) };
 
@@ -246,15 +295,7 @@ export async function spendingByAgency(params: {
     filters.award_type_codes = (awardTypes as Record<string, string[]>)[params.awardType.toLowerCase()];
   }
 
-  const res = await api.post<{ results?: Record<string, unknown>[] }>(
-    "/search/spending_by_category/awarding_agency/",
-    { category: "awarding_agency", filters, limit: params.limit || 20, page: 1 },
-  );
-
-  return (res.results ?? []).map(r => ({
-    name: (r.name as string) || null,
-    amount: Number(r.amount || 0),
-  }));
+  return spendingByCategory("awarding_agency", filters, params.limit ?? 20, params.page ?? 1);
 }
 
 /** Get federal spending for a single state (GET) or all states (POST). */
@@ -262,28 +303,28 @@ export async function spendingByState(params: {
   state?: string;
   fiscalYear?: number;
 }): Promise<{ detail: StateSpendingDetail } | { states: StateSpendingSummary[] }> {
+  const fy = params.fiscalYear ?? currentFiscalYear();
   if (params.state) {
     const fips = (stateFips as Record<string, string>)[params.state.toUpperCase()];
     const path = `/recipient/state/${fips || params.state.toUpperCase()}/`;
-    const queryParams: Record<string, string | number | undefined> = {};
-    if (params.fiscalYear) queryParams.year = params.fiscalYear;
-
-    const res = await api.get<Record<string, unknown>>(path, queryParams);
+    const res = await api.get<Record<string, unknown>>(path, { year: fy });
     return {
       detail: {
+        fiscalYear: fy,
+        populationYear: numeric(res.pop_year),
+        medianHouseholdIncomeYear: numeric(res.mhi_year),
         name: (res.name as string) || null,
-        totalAwards: Number(res.total_prime_amount || 0),
-        totalFaceValueLoans: Number(res.total_face_value_loan_amount || 0),
-        awardCount: Number(res.total_prime_awards || 0),
-        population: Number(res.population || 0),
-        perCapita: Number(res.award_amount_per_capita || 0),
-        medianHouseholdIncome: Number(res.median_household_income || 0),
+        totalAwards: numeric(res.total_prime_amount),
+        totalFaceValueLoans: numeric(res.total_face_value_loan_amount),
+        awardCount: numeric(res.total_prime_awards),
+        population: numeric(res.population),
+        perCapita: numeric(res.award_amount_per_capita),
+        medianHouseholdIncome: numeric(res.median_household_income),
       },
     };
   }
 
   // All states via geography
-  const fy = params.fiscalYear || currentFiscalYear();
   const res = await api.post<{ results?: Record<string, unknown>[] }>(
     "/search/spending_by_geography/",
     {
@@ -298,23 +339,30 @@ export async function spendingByState(params: {
   );
 
   return {
-    states: sorted.slice(0, 30).map(r => ({
+    states: sorted.map(r => ({
       name: (r.display_name as string) || (r.shape_code as string) || null,
       amount: Number(r.aggregated_amount || 0),
-      perCapita: Number(r.per_capita || 0),
-      population: Number(r.population || 0),
+      perCapita: numeric(r.per_capita),
+      population: numeric(r.population),
     })),
   };
 }
 
 /** Get the top recipients of federal spending. */
-export async function topRecipients(params: {
+interface RecipientSpendingOptions {
   fiscalYear?: number;
   awardType?: string;
   state?: string;
   agency?: string;
   limit?: number;
-}): Promise<CategoryItem[]> {
+  page?: number;
+}
+
+export async function topRecipients(params: RecipientSpendingOptions): Promise<CategoryItem[]> {
+  return (await queryRecipientSpending(params)).items;
+}
+
+export async function queryRecipientSpending(params: RecipientSpendingOptions) {
   const fy = params.fiscalYear || currentFiscalYear();
   const filters: Record<string, unknown> = { time_period: buildFiscalYearPeriod(fy) };
 
@@ -324,19 +372,26 @@ export async function topRecipients(params: {
   if (params.state) filters.place_of_performance_locations = [{ country: "USA", state: params.state.toUpperCase() }];
   if (params.agency) filters.agencies = [{ type: "awarding", tier: "toptier", name: params.agency }];
 
-  const res = await api.post<{ results?: Record<string, unknown>[] }>(
-    "/search/spending_by_category/recipient/",
-    { category: "recipient", filters, limit: params.limit || 25, page: 1 },
-  );
+  return spendingByCategory("recipient", filters, params.limit ?? 25, params.page ?? 1);
+}
 
-  return (res.results ?? []).map(r => ({
-    name: (r.name as string) || null,
-    amount: Number(r.amount || 0),
-  }));
+async function spendingByCategory(category: "awarding_agency" | "recipient", filters: Record<string, unknown>, limit: number, page: number) {
+  const res = await api.post<{ results?: Record<string, unknown>[]; page_metadata?: { hasNext?: boolean; total?: number } }>(
+    `/search/spending_by_category/${category}/`, { category, filters, limit, page },
+  );
+  return {
+    page,
+    hasNext: res.page_metadata?.hasNext,
+    total: res.page_metadata?.total,
+    items: (res.results ?? []).map(r => ({
+      name: (r.name as string) || null,
+      amount: numeric(r.amount),
+    })),
+  };
 }
 
 /** Get federal spending aggregated by time period. */
-export async function spendingOverTime(params: {
+interface SpendingOverTimeOptions {
   group?: string;
   startDate?: string;
   endDate?: string;
@@ -344,16 +399,19 @@ export async function spendingOverTime(params: {
   awardType?: string;
   state?: string;
   keyword?: string;
-}): Promise<SpendingPeriod[]> {
-  const defaultStart = new Date();
-  defaultStart.setFullYear(defaultStart.getFullYear() - 3);
+}
 
-  const filters: Record<string, unknown> = {
-    time_period: [{
-      start_date: params.startDate || defaultStart.toISOString().split("T")[0],
-      end_date: params.endDate || new Date().toISOString().split("T")[0],
-    }],
-  };
+export async function spendingOverTime(params: SpendingOverTimeOptions): Promise<SpendingPeriod[]> {
+  return (await querySpendingOverTime(params)).rows;
+}
+
+export async function querySpendingOverTime(params: SpendingOverTimeOptions) {
+  const now = new Date();
+  const defaultStart = new Date(now);
+  defaultStart.setUTCFullYear(defaultStart.getUTCFullYear() - 3);
+  const period = dateWindow(params.startDate || calendarDay(defaultStart), params.endDate || calendarDay(now));
+  const filters: Record<string, unknown> = { time_period: [period] };
+  const group = params.group ?? "month";
 
   if (params.agency) filters.agencies = [{ type: "awarding", tier: "toptier", name: params.agency }];
   if (params.awardType && (awardTypes as Record<string, string[]>)[params.awardType.toLowerCase()]) {
@@ -364,18 +422,21 @@ export async function spendingOverTime(params: {
 
   const res = await api.post<{ results?: Record<string, unknown>[] }>(
     "/search/spending_over_time/",
-    { group: params.group || "month", filters },
+    { group, filters },
   );
 
-  return (res.results ?? []).map(r => {
-    const period = r.time_period as Record<string, unknown> | undefined;
+  const rows = (res.results ?? []).map(r => {
+    const monthOrQuarter = r.time_period as Record<string, unknown> | undefined;
     return {
-      fiscalYear: period?.fiscal_year ? Number(period.fiscal_year) : null,
-      month: period?.month ? Number(period.month) : null,
-      quarter: period?.quarter ? Number(period.quarter) : null,
-      amount: Number(r.aggregated_amount || 0),
+      fiscalYear: numeric(monthOrQuarter?.fiscal_year),
+      ...(group === "calendar_year" ? { calendarYear: numeric(monthOrQuarter?.calendar_year) } : {}),
+      month: numeric(monthOrQuarter?.month),
+      quarter: numeric(monthOrQuarter?.quarter),
+      amount: numeric(r.aggregated_amount),
     };
-  });
+  }).sort((a, b) => (a.fiscalYear ?? a.calendarYear ?? 0) - (b.fiscalYear ?? b.calendarYear ?? 0) ||
+    (a.quarter ?? 0) - (b.quarter ?? 0) || (a.month ?? 0) - (b.month ?? 0));
+  return { rows, period, group };
 }
 
 /** Get an overview of a federal agency's spending, including budgetary resources. */
@@ -388,22 +449,24 @@ export async function agencyOverview(
 
   const res = await api.get<Record<string, unknown>>(`/agency/${agencyCode}/`, queryParams);
 
-  const fy = fiscalYear || (res.fiscal_year as number) || new Date().getFullYear();
+  const fy = fiscalYear ?? numeric(res.fiscal_year) ?? currentFiscalYear();
 
-  // Also fetch budgetary resources
   let totalBudgetaryResources: number | null = null;
   let obligationsIncurred: number | null = null;
+  let budgetStatus: string | undefined;
   try {
-    const budgetRes = await api.get<{ agency_budgetary_resources?: Record<string, unknown>[] }>(
-      `/agency/${agencyCode}/budgetary_resources/`, { fiscal_year: fy },
+    const budgetRes = await api.get<{ agency_data_by_year?: Record<string, unknown>[] }>(
+      `/agency/${agencyCode}/budgetary_resources/`,
     );
-    const resources = budgetRes.agency_budgetary_resources;
-    if (resources?.length) {
-      totalBudgetaryResources = Number(resources[0].agency_total_obligated || 0);
-      obligationsIncurred = Number(resources[0].agency_obligation || 0);
+    const resource = budgetRes.agency_data_by_year?.find(row => numeric(row.fiscal_year) === fy);
+    if (resource) {
+      totalBudgetaryResources = numeric(resource.agency_budgetary_resources);
+      obligationsIncurred = numeric(resource.agency_total_obligated);
+    } else {
+      budgetStatus = `Budget endpoint returned no agency resource row for FY ${fy}.`;
     }
-  } catch {
-    // Budget data not always available
+  } catch (error) {
+    budgetStatus = `Budget lookup failed: ${error instanceof Error ? error.message : String(error)}`;
   }
 
   return {
@@ -414,6 +477,7 @@ export async function agencyOverview(
     website: (res.website as string) || null,
     totalBudgetaryResources,
     obligationsIncurred,
+    budgetStatus,
   };
 }
 

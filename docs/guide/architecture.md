@@ -148,14 +148,19 @@ Cross-cutting prompts are **module-aware**: when modules are selectively loaded 
 
 ## Cross-Agency Resolvers
 
-Three server-level tools join identities across modules in one call, each
-returning the identifiers plus ready-to-run follow-up calls: `resolve_entity`
-(companies — SEC, FEC, lobbying, USAspending, and for pharma Open Payments +
-FAERS), `resolve_person` (politicians — FEC candidate/fundraising/principal
-committee joined to the BioGuide ID), and `resolve_place` (Census FIPS/ucgid,
-ACS demographics, QCEW wage area, FEMA history). They orchestrate the module
-tools through the same execute path as `code_mode`, so hardening and caching
-apply; nightly join tests keep the cross-agency seams honest.
+Three server-level tools query multiple agencies and return records with
+follow-up calls. Each agency call uses the same argument normalization and
+schema validation as a direct module call.
+
+- `resolve_entity` uses exact SEC matches for CIK follow-ups. It labels potential
+  FEC PAC links as name matches and searches USAspending contracts and grants
+  separately over five fiscal years, including the current year to date.
+- `resolve_person` uses full name tokens and available office and district data
+  for current congressional delegations. It surfaces ambiguous FEC candidates
+  and reports fundraising through the latest available date.
+- `resolve_place` applies the state qualifier and exact-match tier before
+  comparing population. It reports ambiguity within that tier and labels the
+  ACS vintage and available annual QCEW year.
 
 ## The Hardening Layer
 
