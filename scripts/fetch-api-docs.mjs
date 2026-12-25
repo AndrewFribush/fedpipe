@@ -269,12 +269,19 @@ async function crawlJobs() {
 
 // ── Generators: pages produced by querying the APIs themselves ──
 
+/** Pages made here are committed to a public repo, so an address in an error never carries its key. */
+function withoutSecrets(url) {
+  const u = new URL(url);
+  for (const name of [...u.searchParams.keys()]) if (/key|token|userid|secret/i.test(name)) u.searchParams.set(name, "REMOVED");
+  return u.toString();
+}
+
 async function getJson(url, extraHeaders = {}) {
   const res = await fetch(url, {
     headers: { "User-Agent": USER_AGENT, Accept: "application/json", ...extraHeaders },
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status} for ${withoutSecrets(url)}`);
   return res.json();
 }
 
