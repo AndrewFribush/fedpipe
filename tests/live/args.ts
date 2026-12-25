@@ -298,6 +298,7 @@ export const TOOL_ARGS: Record<string, ArgsEntry> = {
   usda_crop_data: { commodity: "CORN", year: 2023 },
   usda_livestock: { commodity: "CATTLE", year: 2023 },
   usda_prices: { commodity: "CORN", year: 2023 },
+  usda_ag_count: { commodity_desc: "CORN", year: 2023, agg_level_desc: "NATIONAL", freq_desc: "ANNUAL" },
 
   // ─── USGS ───────────────────────────────────────────────────────────
   usgs_water_data: { sites: "01646500", parameter_cd: "00060" },

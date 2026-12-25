@@ -19,6 +19,7 @@ import {
   getStateTotals,
   listAvailableDatasets,
   PAYMENT_TYPES,
+  type PaymentQueryResult,
   clearCache as sdkClearCache,
 } from "./sdk.js";
 import { tableResponse, listResponse, emptyResponse } from "../../shared/response.js";
@@ -45,6 +46,28 @@ function briefPayment(r: Record<string, any>): Record<string, unknown> {
   };
 }
 
+function paymentScope(data: PaymentQueryResult) {
+  return {
+    ...data.dataset,
+    unit: "USD",
+    sourceFailed: false,
+    returnedCount: data.results.length,
+    moreAvailable: data.count === undefined ? undefined : data.results.length < data.count,
+  };
+}
+
+function paymentTable(
+  summary: string,
+  data: PaymentQueryResult,
+  rows: Record<string, unknown>[],
+  meta: Record<string, unknown>,
+) {
+  const result = JSON.parse(tableResponse(summary, { rows, total: data.count, meta }));
+  if (data.count === undefined) result.data.total = null;
+  if (typeof data.count === "number" && data.count > rows.length) result.data.truncated = true;
+  return JSON.stringify(result);
+}
+
 export const tools: Tool<any, any>[] = [
   {
     name: "open_payments_search",
@@ -59,15 +82,17 @@ export const tools: Tool<any, any>[] = [
       state: z.string().optional().describe("Two-letter state: 'CA', 'TX', 'NY'"),
       specialty: z.string().optional().describe("Medical specialty (partial match): 'Cardiology', 'Orthopedic', 'Psychiatry'"),
       product: z.string().optional().describe("Drug/device brand name (partial match): 'Ozempic', 'Humira', 'Stelara'. Matches either associated-product column, so it isolates one drug from a company's whole portfolio."),
-      year: z.string().optional().describe("Payment year (auto-discovers latest if omitted). Available: 2018-2024+, new years added automatically when CMS publishes."),
-      limit: z.number().int().max(100).default(20).describe("Max results (default 20)"),
+      year: z.string().optional().describe("Payment year. Omit for the latest general payment dataset listed by CMS."),
+      limit: z.number().int().min(1).max(100).default(20).describe("Max results (default 20)"),
     }),
     execute: async (args) => {
       const data = await searchPayments(args);
-      if (!data.results?.length) return emptyResponse("No payments found matching the criteria.");
-      return tableResponse(
-        `Open Payments: ${data.count?.toLocaleString() ?? "?"} matching records (showing ${data.results.length})`,
-        { rows: (data.results as Record<string, any>[]).map(briefPayment), total: data.count },
+      const meta = paymentScope(data);
+      const period = meta.programYear ?? "unreported year";
+      if (!data.results.length) return emptyResponse(`No matching open payments for program year ${period}.`, meta);
+      return paymentTable(
+        `Open Payments (program year ${period}, USD): showing ${data.results.length} of ${data.count ?? "an unknown number of"} matching records`,
+        data, data.results.map(briefPayment), meta,
       );
     },
   },
@@ -86,7 +111,7 @@ export const tools: Tool<any, any>[] = [
       specialty: z.string().optional().describe("Specialty: 'Orthopaedic', 'Cardio', 'Neurology'"),
       product: z.string().optional().describe("Drug/device brand name (partial match): 'Ozempic', 'Humira'. Isolates one product — combine with a company/state/specialty filter (a product alone matches too many rows to sort in time)."),
       year: z.string().optional().describe("Year (auto-discovers latest)"),
-      limit: z.number().int().max(100).default(20).describe("Number of top results (default 20)"),
+      limit: z.number().int().min(1).max(100).default(20).describe("Number of top results (default 20)"),
     }),
     execute: async (args) => {
       // Unfiltered sorts/group-bys scan the whole ~14M-row annual dataset and time out upstream
@@ -101,10 +126,12 @@ export const tools: Tool<any, any>[] = [
         sortBy: "total_amount_of_payment_usdollars",
         sortOrder: "desc",
       });
-      if (!data.results?.length) return emptyResponse("No payments found.");
-      return tableResponse(
-        `Top payments (sorted by amount, ${data.count?.toLocaleString() ?? "?"} total matches)`,
-        { rows: (data.results as Record<string, any>[]).map(briefPayment), total: data.count },
+      const meta = paymentScope(data);
+      const period = meta.programYear ?? "unreported year";
+      if (!data.results.length) return emptyResponse(`No matching top payments for program year ${period}.`, meta);
+      return paymentTable(
+        `Top payments (program year ${period}, USD): showing ${data.results.length} of ${data.count ?? "an unknown number of"} matching records`,
+        data, data.results.map(briefPayment), meta,
       );
     },
   },
@@ -112,9 +139,8 @@ export const tools: Tool<any, any>[] = [
   {
     name: "open_payments_top_doctors",
     description:
-      "Find the HIGHEST-PAID doctors by TOTAL payments received — aggregates all individual payments per doctor.\n" +
-      "Groups by doctor and sums all their payments, sorted by total descending.\n" +
-      "This is the key tool for finding doctors with the biggest pharma relationships.",
+      "Rank CMS covered-recipient profiles by matching general payments in US dollars for a program year. " +
+      "Excludes payments without a CMS profile ID. Display fields show representative values from matching payments.",
     annotations: { title: "Open Payments: Top Doctors", readOnlyHint: true },
     parameters: z.object({
       state: z.string().optional().describe("Two-letter state: 'WA', 'CA', 'TX'"),
@@ -122,7 +148,7 @@ export const tools: Tool<any, any>[] = [
       company: z.string().optional().describe("Company name: 'Pfizer', 'Stryker'"),
       product: z.string().optional().describe("Drug/device brand name (partial match): 'Ozempic', 'Humira'. Finds the doctors paid most for one product — combine with a company/state/specialty filter (a product alone matches too many rows to group in time)."),
       year: z.string().optional().describe("Year (auto-discovers latest)"),
-      limit: z.number().int().max(100).default(20).describe("Number of top doctors (default 20)"),
+      limit: z.number().int().min(1).max(100).default(20).describe("Number of top doctors (default 20)"),
     }),
     execute: async (args) => {
       // Unfiltered sorts/group-bys scan the whole ~14M-row annual dataset and time out upstream
@@ -133,10 +159,12 @@ export const tools: Tool<any, any>[] = [
         throw new Error("open_payments_top_doctors: provide at least one of state, company, or specialty (product alone is not selective enough) — an unfiltered group-by times out on the CMS API.");
       }
       const data = await getTopDoctorTotals(args);
-      if (!data.results?.length) return emptyResponse("No grouped payment data found.");
-      return tableResponse(
-        `Top doctors by total payments received`,
-        { rows: data.results as Record<string, unknown>[], total: data.count },
+      const coverage = "Excludes payments without a CMS profile ID.";
+      const meta = { ...paymentScope(data), excludesUnidentifiedRecipients: true };
+      if (!data.results?.length) return emptyResponse(`No grouped payment data found for program year ${meta.programYear}. ${coverage}`, meta);
+      return paymentTable(
+        `Top CMS covered-recipient profiles by matching general payments in USD (program year ${meta.programYear}): showing ${data.results.length} of ${data.count ?? "an unknown number of"} profiles. ${coverage}`,
+        data, data.results, meta,
       );
     },
   },
@@ -166,14 +194,28 @@ export const tools: Tool<any, any>[] = [
       "Get national-level Open Payment totals and averages across all years.\n" +
       "Shows how much money flows from pharma to doctors nationally.",
     annotations: { title: "Open Payments: National Summary", readOnlyHint: true },
-    parameters: z.object({}),
-    execute: async () => {
-      const data = await getNationalTotals();
-      if (!data.results?.length) return emptyResponse("No summary data found.");
-      return listResponse(
-        `Open Payments National Summary`,
-        { items: data.results as Record<string, unknown>[], total: data.results.length },
-      );
+    parameters: z.object({
+      limit: z.number().int().min(1).max(100).default(20).describe("Number of summary rows per page"),
+      offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER - 100).default(0).describe("Row offset. Use nextOffset from the previous response."),
+    }),
+    execute: async ({ limit, offset }) => {
+      const { results, count, coveragePeriod } = await getNationalTotals({ limit, offset });
+      if (!Array.isArray(results) || !Number.isSafeInteger(count) || count < 0 ||
+          (results.length > 0 && count < offset + results.length) ||
+          (!results.length && offset < count)) {
+        throw new Error("CMS returned invalid national Open Payments summary pagination.");
+      }
+      const moreAvailable = offset + results.length < count;
+      const nextOffset = moreAvailable ? offset + results.length : undefined;
+      const meta = {
+        period: coveragePeriod ?? "All program years in the CMS national summary", unit: "USD for monetary fields",
+        sourceFailed: false, count, limit, offset, nextOffset, moreAvailable, returnedCount: results.length,
+      };
+      if (!results.length) return emptyResponse(`No national summary rows at offset ${offset} (${count} matching rows, ${meta.period}).`, meta);
+      const summary = `Open Payments National Summary (${meta.period}): showing ${results.length} of ${count} rows at offset ${offset}`;
+      const output = JSON.parse(listResponse(summary, { items: results, total: count, meta }));
+      output.data.truncated = moreAvailable || offset > 0;
+      return JSON.stringify(output);
     },
   },
 
@@ -188,14 +230,16 @@ export const tools: Tool<any, any>[] = [
       doctor: z.string().optional().describe("Doctor last name: 'Smith'"),
       state: z.string().optional().describe("Two-letter state: 'CA', 'WA'"),
       year: z.string().optional().describe("Year (auto-discovers latest if omitted)"),
-      limit: z.number().int().max(100).default(20).describe("Max results (default 20)"),
+      limit: z.number().int().min(1).max(100).default(20).describe("Max results (default 20)"),
     }),
     execute: async (args) => {
       const data = await searchResearchPayments(args);
-      if (!data.results?.length) return emptyResponse("No research payments found.");
-      return tableResponse(
-        `Research Payments: ${data.count?.toLocaleString() ?? "?"} records (showing ${data.results.length})`,
-        { rows: data.results as Record<string, unknown>[], total: data.count },
+      const meta = paymentScope(data);
+      const period = meta.programYear ?? "unreported year";
+      if (!data.results.length) return emptyResponse(`No matching research payments for program year ${period}.`, meta);
+      return paymentTable(
+        `Research Payments (program year ${period}, USD): showing ${data.results.length} of ${data.count ?? "an unknown number of"} matching records`,
+        data, data.results, meta,
       );
     },
   },
@@ -211,14 +255,16 @@ export const tools: Tool<any, any>[] = [
       doctor: z.string().optional().describe("Doctor last name"),
       state: z.string().optional().describe("Two-letter state: 'CA', 'WA'"),
       year: z.string().optional().describe("Year (auto-discovers latest if omitted)"),
-      limit: z.number().int().max(100).default(20).describe("Max results (default 20)"),
+      limit: z.number().int().min(1).max(100).default(20).describe("Max results (default 20)"),
     }),
     execute: async (args) => {
       const data = await searchOwnershipPayments(args);
-      if (!data.results?.length) return emptyResponse("No ownership payments found.");
-      return tableResponse(
-        `Ownership Payments: ${data.count?.toLocaleString() ?? "?"} records (showing ${data.results.length})`,
-        { rows: data.results as Record<string, unknown>[], total: data.count },
+      const meta = paymentScope(data);
+      const period = meta.programYear ?? "unreported year";
+      if (!data.results.length) return emptyResponse(`No matching ownership payments for program year ${period}.`, meta);
+      return paymentTable(
+        `Ownership Payments (program year ${period}, USD): showing ${data.results.length} of ${data.count ?? "an unknown number of"} matching records`,
+        data, data.results, meta,
       );
     },
   },

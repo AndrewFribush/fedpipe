@@ -87,7 +87,9 @@ export interface EchoSearchResult {
 
 /** ECHO Facility Detail (from dfr_rest_services.get_dfr). */
 export interface EchoFacilityDetail {
+  notFound?: true;
   Results: {
+    Error?: string;
     Message?: string;
     RegistryID?: string;
     Reports?: Record<string, unknown>;
@@ -131,6 +133,17 @@ export interface TRIFacility {
 
 /** GHG (Greenhouse Gas) emitter record. */
 export interface GHGEmitter {
+  facility_name?: string;
+  facility_id?: number;
+  state?: string;
+  city?: string;
+  zip?: string;
+  latitude?: number;
+  longitude?: number;
+  sector_name?: string;
+  subsector_name?: string;
+  year?: number;
+  co2e_emission?: number;
   FACILITY_NAME?: string;
   FACILITY_ID?: number;
   STATE?: string;
@@ -346,10 +359,20 @@ export async function searchFacilities(opts: {
  *   const detail = await getFacilityDetail("110000350016");
  */
 export async function getFacilityDetail(registryId: string): Promise<EchoFacilityDetail> {
-  return echo.get<EchoFacilityDetail>("/dfr_rest_services.get_dfr", {
+  const data = await echo.get<EchoFacilityDetail>("/dfr_rest_services.get_dfr", {
     p_id: registryId,
     output: "JSON",
   });
+  const result = data?.Results;
+  if (!result || typeof result !== "object" || Array.isArray(result) || !Object.keys(result).length) {
+    throw new Error("EPA ECHO returned an invalid detailed facility report.");
+  }
+  const missing = /^(?:(?:facility|registry id)(?: \d+)? not found|no facility found|no records found for registry id \d+)(?: for registry id \d+)?[.!]?$/i;
+  const error = result.Error;
+  if (typeof error === "string" && missing.test(error.trim())) return { ...data, notFound: true };
+  if (error) throw new Error(`EPA ECHO facility report failed: ${typeof error === "string" ? error : "unrecognized error response"}`);
+  if (typeof result.Message === "string" && missing.test(result.Message.trim())) return { ...data, notFound: true };
+  return data;
 }
 
 /**
@@ -384,6 +407,25 @@ const STATE_ABBR_TO_FIPS: Record<string, string> = {
   SC: "45", SD: "46", TN: "47", TX: "48", UT: "49", VT: "50", VA: "51", WA: "53", WV: "54", WI: "55", WY: "56",
 };
 
+interface EnvirofactsWindow {
+  rows?: number;
+  /** Number of records to skip, default 0. */
+  offset?: number;
+}
+
+async function getEnvirofactsWindow<T>(path: string, opts: EnvirofactsWindow): Promise<T[]> {
+  const { rows = 100, offset = 0 } = opts;
+  if (!Number.isSafeInteger(rows) || rows < 1 || !Number.isSafeInteger(offset) || offset < 0 ||
+      !Number.isSafeInteger(offset + rows)) {
+    throw new Error("EPA Envirofacts requires a positive row limit and a nonnegative offset.");
+  }
+  const result = await envirofacts.get<T[]>(`${path}/${offset + 1}:${offset + rows}/JSON`);
+  if (!Array.isArray(result) || result.some(row => !row || typeof row !== "object" || Array.isArray(row))) {
+    throw new Error("EPA Envirofacts returned an invalid results window.");
+  }
+  return result;
+}
+
 /**
  * Get Toxics Release Inventory (TRI) facility data by state.
  * Returns facilities reporting chemical releases to EPA under EPCRA Section 313.
@@ -401,9 +443,7 @@ const STATE_ABBR_TO_FIPS: Record<string, string> = {
 export async function getToxicReleases(opts: {
   state: string;
   county?: string;
-  rows?: number;
-}): Promise<TRIFacility[]> {
-  const limit = opts.rows ?? 100;
+} & EnvirofactsWindow): Promise<TRIFacility[]> {
   const state = opts.state.toUpperCase();
   let path = `/tri.tri_facility/state_abbr/equals/${state}`;
   if (opts.county) {
@@ -423,8 +463,7 @@ export async function getToxicReleases(opts: {
       path += `/county_name/equals/${encodeURIComponent(c.toUpperCase())}`;
     }
   }
-  path += `/1:${limit}/JSON`;
-  return envirofacts.get<TRIFacility[]>(path);
+  return getEnvirofactsWindow<TRIFacility>(path, opts);
 }
 
 /**
@@ -437,12 +476,24 @@ export async function getToxicReleases(opts: {
  */
 export async function getGreenhouseGasEmissions(opts: {
   state: string;
-  rows?: number;
-}): Promise<GHGEmitter[]> {
-  const limit = opts.rows ?? 100;
-  return envirofacts.get<GHGEmitter[]>(
-    `/ghg.ghg_emitter_sector/state/equals/${opts.state.toUpperCase()}/1:${limit}/JSON`,
+} & EnvirofactsWindow): Promise<GHGEmitter[]> {
+  const rows = await getEnvirofactsWindow<GHGEmitter>(
+    `/ghg.ghg_emitter_sector/state/equals/${opts.state.toUpperCase()}`, opts,
   );
+  // Preserve the upstream JSON keys in serialized output while supporting
+  // the uppercase property names advertised by earlier SDK versions.
+  return rows.map(row => {
+    const result = { ...row };
+    const aliases = {
+      FACILITY_NAME: row.facility_name, FACILITY_ID: row.facility_id, STATE: row.state, CITY: row.city, ZIP: row.zip,
+      LATITUDE: row.latitude, LONGITUDE: row.longitude, SECTOR: row.sector_name, SUBSECTOR: row.subsector_name,
+      YEAR: row.year, CO2E_EMISSION: row.co2e_emission,
+    };
+    for (const [key, value] of Object.entries(aliases)) {
+      if (!(key in result) && value !== undefined) Object.defineProperty(result, key, { value, configurable: true, writable: true });
+    }
+    return result;
+  });
 }
 
 /**
@@ -455,12 +506,8 @@ export async function getGreenhouseGasEmissions(opts: {
  */
 export async function getDrinkingWaterSystems(opts: {
   state: string;
-  rows?: number;
-}): Promise<WaterSystem[]> {
-  const limit = opts.rows ?? 100;
-  return envirofacts.get<WaterSystem[]>(
-    `/sdwis.water_system/state_code/equals/${opts.state.toUpperCase()}/1:${limit}/JSON`,
-  );
+} & EnvirofactsWindow): Promise<WaterSystem[]> {
+  return getEnvirofactsWindow<WaterSystem>(`/sdwis.water_system/state_code/equals/${opts.state.toUpperCase()}`, opts);
 }
 
 /**
@@ -512,11 +559,9 @@ export async function searchEnforcementCases(opts: {
  */
 export async function getSuperfundSites(opts: {
   state: string;
-  rows?: number;
-}): Promise<SuperfundSite[]> {
-  const limit = opts.rows ?? 100;
-  return envirofacts.get<SuperfundSite[]>(
-    `/sems.envirofacts_site/fk_ref_state_code/equals/${opts.state.toUpperCase()}/1:${limit}/JSON`,
+} & EnvirofactsWindow): Promise<SuperfundSite[]> {
+  return getEnvirofactsWindow<SuperfundSite>(
+    `/sems.envirofacts_site/fk_ref_state_code/equals/${opts.state.toUpperCase()}`, opts,
   );
 }
 

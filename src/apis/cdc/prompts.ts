@@ -10,7 +10,7 @@ export const prompts: InputPrompt<any, any>[] = [
     description: "Comprehensive U.S. health snapshot: leading causes of death, life expectancy, and international comparison.",
     load: async () =>
       "Build a comprehensive health overview:\n\n" +
-      "1. Use cdc_causes_of_death (no state filter, most recent year) for top 10 causes nationally\n" +
+      "1. Use cdc_causes_of_death({\"state\":\"United States\",\"year\":2017,\"limit\":10,\"exclude_all_causes\":true}) for the national top ten causes by death count, excluding the all-causes aggregate\n" +
       "2. Use cdc_life_expectancy for recent trends by race and sex\n" +
       "3. Use wb_compare with SP.DYN.LE00.IN to compare U.S. life expectancy to GB, DE, JP, CA, FR\n" +
       "4. Use wb_compare with SH.XPD.CHEX.PC.CD to compare health spending per capita\n\n" +

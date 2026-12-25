@@ -169,6 +169,9 @@ export async function findAircraft(nNumber: string): Promise<{ data: Aircraft | 
 
 /** Aircraft registered to an owner (name substring), optionally by state. */
 export async function searchByOwner(params: { name: string; state?: string; limit?: number }): Promise<BulkStatus & { rows: Aircraft[]; total: number }> {
+  if (params.limit !== undefined && (!Number.isSafeInteger(params.limit) || params.limit < 1)) {
+    throw new Error("FAA owner fleet limit must be a positive integer.");
+  }
   const { db, status } = await ensureDb();
   try {
     const where = ["owner_name LIKE ? ESCAPE '!'"];

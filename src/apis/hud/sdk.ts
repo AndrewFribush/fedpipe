@@ -65,7 +65,7 @@ export interface FairMarketRent {
   two_bedroom?: number;
   three_bedroom?: number;
   four_bedroom?: number;
-  basicdata?: Record<string, unknown>;
+  basicdata?: Record<string, unknown> | Record<string, unknown>[];
   [key: string]: unknown;
 }
 
@@ -85,28 +85,35 @@ export interface IncomeLimit {
 
 // ─── Public API ──────────────────────────────────────────────────────
 
+async function getHudList<T>(path: string, id: string): Promise<T[]> {
+  const response = await api.get<T[] | { data: T[] }>(path);
+  const rows = Array.isArray(response) ? response : response?.data;
+  if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== "object" ||
+      typeof (row as Record<string, unknown>)[id] !== "string")) {
+    throw new Error(`HUD returned an invalid list response for ${path}.`);
+  }
+  return rows;
+}
+
 /**
  * List all U.S. states with their codes.
  */
 export async function listStates(): Promise<HudState[]> {
-  const res = (await api.get("/fmr/listStates")) as HudState[] | unknown;
-  return Array.isArray(res) ? res : [];
+  return getHudList<HudState>("/fmr/listStates", "state_code");
 }
 
 /**
  * List counties in a state.
  */
 export async function listCounties(stateId: string): Promise<HudCounty[]> {
-  const res = (await api.get(`/fmr/listCounties/${encodeURIComponent(stateId.toUpperCase())}`)) as HudCounty[] | unknown;
-  return Array.isArray(res) ? res : [];
+  return getHudList<HudCounty>(`/fmr/listCounties/${encodeURIComponent(stateId.toUpperCase())}`, "fips_code");
 }
 
 /**
  * List metropolitan/CBSA areas.
  */
 export async function listMetroAreas(): Promise<HudMetroArea[]> {
-  const res = (await api.get("/fmr/listMetroAreas")) as HudMetroArea[] | unknown;
-  return Array.isArray(res) ? res : [];
+  return getHudList<HudMetroArea>("/fmr/listMetroAreas", "cbsa_code");
 }
 
 /**
