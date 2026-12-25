@@ -56,6 +56,8 @@ const SIG_EOCD = 0x06054b50;
  * Supports stored (0) and deflate (8) — the only methods these datasets use.
  */
 const DEFAULT_UNZIP_BYTES = 384 * 1024 * 1024;
+const DOWNLOAD_LIMIT = 128 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 10_000;
 const crcTable = Uint32Array.from({ length: 256 }, (_, index) => {
   for (let bit = 0; bit < 8; bit++) index = (index >>> 1) ^ ((index & 1) ? 0xedb88320 : 0);
   return index;
@@ -74,6 +76,7 @@ export function unzipEntries(
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > DEFAULT_UNZIP_BYTES) {
     throw new Error("bulk: invalid unzip size limit");
   }
+  if (buf.length > DOWNLOAD_LIMIT) throw new Error("bulk: compressed ZIP size limit exceeded");
   let eocd = -1;
   for (let i = buf.length - 22; i >= 0 && i >= buf.length - 22 - 0xffff; i--) {
     if (buf.readUInt32LE(i) === SIG_EOCD && i + 22 + buf.readUInt16LE(i + 20) === buf.length) {
@@ -83,6 +86,7 @@ export function unzipEntries(
   }
   if (eocd < 0) throw new Error("bulk: not a complete ZIP");
   const count = buf.readUInt16LE(eocd + 10);
+  if (count > MAX_ZIP_ENTRIES) throw new Error("bulk: ZIP entry count limit exceeded");
   const central = buf.readUInt32LE(eocd + 16);
   const centralEnd = central + buf.readUInt32LE(eocd + 12);
   if (centralEnd !== eocd || buf.readUInt32LE(eocd + 4) !== 0 ||
@@ -131,7 +135,6 @@ export function unzipEntries(
 }
 
 const HOUR = 3_600_000;
-const DOWNLOAD_LIMIT = 128 * 1024 * 1024;
 
 function sourceDate(response: Response): string {
   const date = response.headers.get("last-modified");

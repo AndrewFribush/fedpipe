@@ -32,11 +32,10 @@ const aqs = createClient({
   rateLimit: { perSecond: 0.2, burst: 1 },
   cacheTtlMs: 24 * 60 * 60 * 1000, // 24 hours — AQS data is historical, not real-time
   checkError: (data) => {
-    const d = data as { Header?: Array<{ status?: string; error?: string[] }> };
-    const h = d?.Header?.[0];
-    if (h?.status === "Failed") return h.error?.join("; ") ?? "AQS request failed";
-    return null;
+    const header = (data as AqsResponse)?.Header?.[0];
+    return typeof header?.status === "string" && header.status.trim().toLowerCase() === "failed" ? "AQS request failed" : null;
   },
+  validateResponse: (data) => Array.isArray(aqsRows(data as AqsResponse)),
 });
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -45,6 +44,22 @@ const aqs = createClient({
 export interface AqsResponse<T = Record<string, unknown>> {
   Header: Array<{ status: string; rows?: number; request_time?: string }>;
   Data: T[];
+}
+
+/** The documented Body and the observed Data envelope share the same header. */
+function aqsRows<T>(response: Omit<AqsResponse<T>, "Data"> & { Data?: T[]; Body?: T[] }): T[] {
+  const header = response?.Header?.[0];
+  const status = typeof header?.status === "string" ? header.status.trim().toLowerCase() : undefined;
+  if (status === "failed") throw new Error("EPA AQS: source returned a failed status");
+  const empty = status === "no data matched your selection";
+  const rows = Array.isArray(response?.Body) ? response.Body : response?.Data;
+  if ((!empty && status !== "success") || !Array.isArray(rows) ||
+      rows.some(row => row === null || typeof row !== "object" || Array.isArray(row)) ||
+      (header.rows !== undefined && header.rows !== rows.length) ||
+      (rows.length === 0 && header.rows !== 0 && !empty) || (empty && rows.length !== 0)) {
+    throw new Error("EPA AQS: unexpected response shape or inconsistent rows");
+  }
+  return rows;
 }
 
 /** AQS annual/daily/quarterly summary record. */
@@ -120,7 +135,9 @@ export const AQS_SERVICES = {
  *
  * State codes are 2-digit FIPS codes (with leading zero): '01'=AL, '06'=CA, '37'=NC, '48'=TX.
  * Parameter codes: 44201=Ozone, 88101=PM2.5, 42401=SO2, 42101=CO, 42602=NO2.
- * bdate/edate must be in same year (YYYYMMDD format).
+ * Dates use YYYYMMDD. Annual and quarterly services use only the years and
+ * return whole calendar years or all quarters in those years. Daily and
+ * sample requests must use dates in the same calendar year.
  *
  * Example:
  *   const data = await getAirQuality({ state: "06", param: "44201", bdate: "20240101", edate: "20241231" });
@@ -144,7 +161,7 @@ export async function getAirQuality(opts: {
   if (opts.county) params.county = opts.county;
 
   const res = await aqs.get<AqsResponse<AqsSummary>>(`/${service}/${geo}`, params);
-  return res?.Data ?? [];
+  return aqsRows(res);
 }
 
 /**
@@ -188,7 +205,7 @@ export async function getAirMonitors(opts: {
   if (opts.county) params.county = opts.county;
 
   const res = await aqs.get<AqsResponse<AqsMonitor>>(`/monitors/${geo}`, params);
-  return res?.Data ?? [];
+  return aqsRows(res);
 }
 
 /** Clear cached responses. */

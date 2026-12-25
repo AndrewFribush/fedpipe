@@ -25,6 +25,7 @@ export interface EcfsFiling {
   filers: string[];
   type: string | null;
   dateReceived: string | null;
+  dateDisseminated: string | null;
   text: string | null;
   documentUrls: string[];
 }
@@ -35,7 +36,8 @@ function mapFiling(f: Record<string, any>): EcfsFiling {
     proceedings: Array.isArray(f.proceedings) ? f.proceedings.map((p: any) => String(p.name ?? "")).filter(Boolean) : [],
     filers: Array.isArray(f.filers) ? f.filers.map((p: any) => String(p.name ?? "")).filter(Boolean) : [],
     type: f.submissiontype?.description ?? f.submissiontype?.short ?? null,
-    dateReceived: f.date_received ?? f.date_disseminated ?? null,
+    dateReceived: f.date_received ?? null,
+    dateDisseminated: f.date_disseminated ?? null,
     text: f.text_data ? String(f.text_data).replace(/\s+/g, " ").trim().slice(0, 600) : null,
     documentUrls: Array.isArray(f.documents) ? f.documents.map((d: any) => d.src ?? d.download_url).filter(Boolean) : [],
   };
@@ -57,7 +59,8 @@ export async function searchFilings(params: {
   if (params.query) q.q = params.query;
   const res = await api.get<Record<string, any>>("/ecfs/filings", q);
   const filings = res.filing ?? res.filings;
-  return Array.isArray(filings) ? filings.map(mapFiling) : [];
+  if (!Array.isArray(filings)) throw new Error("FCC ECFS: unexpected filing response shape");
+  return filings.map(mapFiling);
 }
 
 export function clearCache(): void {

@@ -10,13 +10,25 @@ import {
   getPublicAssistance,
   getFemaRegions,
   queryDataset,
-  clearCache as sdkClearCache,
-  DATASETS,
-  type DisasterDeclaration,
-  type HousingAssistanceRecord,
-  type PublicAssistanceRecord,
 } from "./sdk.js";
 import { tableResponse, listResponse, emptyResponse } from "../../shared/response.js";
+
+async function pageResponse(
+  unit: string, skip: number, top: number, read: (skip: number, top: number) => Promise<unknown[]>,
+  scope: Record<string, unknown>,
+) {
+  const rows = await read(skip, top);
+  const nextSkip = skip + rows.length;
+  const hasMore = rows.length > 0 && (await read(nextSkip, 1)).length > 0;
+  return tableResponse(
+    rows.length ? `OpenFEMA returned ${rows.length} ${unit} on this page.${hasMore ? " More matching rows are available." : ""}`
+      : `No ${unit} on this OpenFEMA page.`,
+    { rows: rows as Record<string, unknown>[], meta: {
+      ...scope, unit, skip, requestedPageSize: top, returned: rows.length, totalScope: "page", sourceStatus: "ok",
+      hasMore, nextSkip: hasMore ? nextSkip : undefined,
+    } },
+  );
+}
 
 export const tools: Tool<any, any>[] = [
   {
@@ -29,20 +41,14 @@ export const tools: Tool<any, any>[] = [
       year: z.number().optional().describe("Filter by year of declaration"),
       incident_type: z.string().optional().describe("Incident type: Hurricane, Flood, Fire, Severe Storm(s), Tornado, Earthquake, Snow, Biological"),
       declaration_type: z.string().optional().describe("DR=Major Disaster, EM=Emergency, FM=Fire Management"),
-      top: z.number().default(50).describe("Max results (default 50)"),
-      skip: z.number().optional().describe("Number of records to skip for pagination"),
+      top: z.number().int().min(1).default(50).describe("Max results (default 50)"),
+      skip: z.number().int().nonnegative().optional().describe("Number of records to skip for pagination"),
     }),
     execute: async (args) => {
-      const data = await getDisasterDeclarations({
-        state: args.state,
-        year: args.year,
-        incidentType: args.incident_type,
-        declarationType: args.declaration_type,
-        top: args.top,
-        skip: args.skip,
-      });
-      if (!data.length) return emptyResponse("No disaster declarations found.");
-      return tableResponse(`${data.length} disaster declaration(s)`, { rows: data as Record<string, unknown>[], total: data.length });
+      return pageResponse("disaster declaration rows", args.skip ?? 0, args.top,
+        (skip, top) => getDisasterDeclarations({
+          state: args.state, year: args.year, incidentType: args.incident_type, declarationType: args.declaration_type, top, skip,
+        }), { declarationYear: args.year, period: args.year ? String(args.year) : "all available declaration dates" });
     },
   },
   {
@@ -54,19 +60,13 @@ export const tools: Tool<any, any>[] = [
       disaster_number: z.number().optional().describe("FEMA disaster number (from disaster declarations)"),
       state: z.string().max(2).optional().describe("Two-letter state code"),
       county: z.string().optional().describe("County name"),
-      top: z.number().default(50).describe("Max results (default 50)"),
-      skip: z.number().optional().describe("Number of records to skip"),
+      top: z.number().int().min(1).default(50).describe("Max results (default 50)"),
+      skip: z.number().int().nonnegative().optional().describe("Number of records to skip"),
     }),
     execute: async (args) => {
-      const data = await getHousingAssistance({
-        disasterNumber: args.disaster_number,
-        state: args.state,
-        county: args.county,
-        top: args.top,
-        skip: args.skip,
-      });
-      if (!data.length) return emptyResponse("No housing assistance records found.");
-      return tableResponse(`${data.length} housing assistance record(s)`, { rows: data as Record<string, unknown>[], total: data.length });
+      return pageResponse("homeowner housing assistance records", args.skip ?? 0, args.top,
+        (skip, top) => getHousingAssistance({ disasterNumber: args.disaster_number, state: args.state, county: args.county, top, skip }),
+        { disasterNumber: args.disaster_number, period: "all available dates for the selected records", amountUnit: "USD" });
     },
   },
   {
@@ -77,18 +77,13 @@ export const tools: Tool<any, any>[] = [
     parameters: z.object({
       disaster_number: z.number().optional().describe("FEMA disaster number"),
       state: z.string().max(2).optional().describe("Two-letter state code"),
-      top: z.number().default(50).describe("Max results (default 50)"),
-      skip: z.number().optional().describe("Number of records to skip"),
+      top: z.number().int().min(1).default(50).describe("Max results (default 50)"),
+      skip: z.number().int().nonnegative().optional().describe("Number of records to skip"),
     }),
     execute: async (args) => {
-      const data = await getPublicAssistance({
-        disasterNumber: args.disaster_number,
-        state: args.state,
-        top: args.top,
-        skip: args.skip,
-      });
-      if (!data.length) return emptyResponse("No public assistance records found.");
-      return tableResponse(`${data.length} public assistance record(s)`, { rows: data as Record<string, unknown>[], total: data.length });
+      return pageResponse("public assistance grant award activities", args.skip ?? 0, args.top,
+        (skip, top) => getPublicAssistance({ disasterNumber: args.disaster_number, state: args.state, top, skip }),
+        { disasterNumber: args.disaster_number, period: "all available obligation dates for the selected records", amountUnit: "USD" });
     },
   },
   {
@@ -105,7 +100,7 @@ export const tools: Tool<any, any>[] = [
   {
     name: "fema_query",
     description:
-      "General-purpose query against any OpenFEMA v2 dataset. Use this for NFIP flood insurance claims/policies, hazard mitigation grants, mission assignments, IHP registrations, etc. Supports OData $filter syntax.",
+      "General-purpose query against OpenFEMA datasets using their alias or an optional version prefix on a raw endpoint. Use this for NFIP flood insurance claims/policies, hazard mitigation grants, mission assignments, IHP registrations, etc. Supports OData $filter syntax.",
     annotations: { title: "FEMA: Query", readOnlyHint: true },
     parameters: z.object({
       dataset: z
@@ -116,20 +111,15 @@ export const tools: Tool<any, any>[] = [
       filter: z.string().optional().describe("OData $filter expression (e.g. \"state eq 'TX' and yearOfLoss eq '2017'\")"),
       select: z.string().optional().describe("Comma-separated fields to return (OData $select)"),
       order_by: z.string().optional().describe("OData $orderby expression (e.g. 'dateOfLoss desc')"),
-      top: z.number().default(50).describe("Max results (default 50)"),
-      skip: z.number().optional().describe("Offset for pagination"),
+      top: z.number().int().min(1).default(50).describe("Max results (default 50)"),
+      skip: z.number().int().nonnegative().optional().describe("Offset for pagination"),
     }),
     execute: async (args) => {
-      const data = await queryDataset({
-        dataset: args.dataset,
-        filter: args.filter,
-        select: args.select,
-        orderBy: args.order_by,
-        top: args.top,
-        skip: args.skip,
-      });
-      if (!data.length) return emptyResponse("No records found for the given query.");
-      return tableResponse(`${data.length} FEMA record(s)`, { rows: data as Record<string, unknown>[], total: data.length });
+      return pageResponse("dataset records", args.skip ?? 0, args.top,
+        (skip, top) => queryDataset({
+          dataset: args.dataset, filter: args.filter, select: args.select, orderBy: args.order_by, top, skip,
+        }), { dataset: args.dataset, period: args.filter ? "dates defined by the supplied filter" : "all available dates",
+          filter: args.filter, selectedFields: args.select });
     },
   },
 ];

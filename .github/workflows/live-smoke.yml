@@ -15,7 +15,7 @@ on:
         default: false
 
 permissions:
-  contents: write   # the doc-mirror step commits upstream doc changes
+  contents: read
 
 concurrency:
   group: live-smoke
@@ -25,25 +25,12 @@ jobs:
   live:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      DATA_GOV_API_KEY: ${{ secrets.DATA_GOV_API_KEY }}
-      CENSUS_API_KEY: ${{ secrets.CENSUS_API_KEY }}
-      EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
-      FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
-      BEA_API_KEY: ${{ secrets.BEA_API_KEY }}
-      BLS_API_KEY: ${{ secrets.BLS_API_KEY }}
-      NOAA_API_KEY: ${{ secrets.NOAA_API_KEY }}
-      USDA_NASS_API_KEY: ${{ secrets.USDA_NASS_API_KEY }}
-      HUD_USER_TOKEN: ${{ secrets.HUD_USER_TOKEN }}
-      DOL_API_KEY: ${{ secrets.DOL_API_KEY }}
-      USPTO_API_KEY: ${{ secrets.USPTO_API_KEY }}
-      AQS_API_KEY: ${{ secrets.AQS_API_KEY }}
-      AQS_EMAIL: ${{ secrets.AQS_EMAIL }}
-      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
@@ -53,13 +40,29 @@ jobs:
 
       - name: Run live smoke suite
         id: live
+        env:
+          DATA_GOV_API_KEY: ${{ secrets.DATA_GOV_API_KEY }}
+          CENSUS_API_KEY: ${{ secrets.CENSUS_API_KEY }}
+          EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          BEA_API_KEY: ${{ secrets.BEA_API_KEY }}
+          BLS_API_KEY: ${{ secrets.BLS_API_KEY }}
+          NOAA_API_KEY: ${{ secrets.NOAA_API_KEY }}
+          USDA_NASS_API_KEY: ${{ secrets.USDA_NASS_API_KEY }}
+          HUD_USER_TOKEN: ${{ secrets.HUD_USER_TOKEN }}
+          DOL_API_KEY: ${{ secrets.DOL_API_KEY }}
+          USPTO_API_KEY: ${{ secrets.USPTO_API_KEY }}
+          AQS_API_KEY: ${{ secrets.AQS_API_KEY }}
+          AQS_EMAIL: ${{ secrets.AQS_EMAIL }}
+          SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
         continue-on-error: true
         run: |
-          npx vitest run --config vitest.live.config.ts --reporter=default --reporter=json --outputFile=live-results.json
-          echo "exit=$?" >> "$GITHUB_OUTPUT"
+          status=0
+          npx vitest run --config vitest.live.config.ts --reporter=json --outputFile="$RUNNER_TEMP/live-results-raw.json" > "$RUNNER_TEMP/live-run.log" 2>&1 || status=$?
+          node scripts/live-summary.mjs "$RUNNER_TEMP/live-results-raw.json" --sanitize > live-results.json
+          exit "$status"
 
-      # The live run just warmed the disk cache — replay everything offline
-      # to verify the replay machinery itself stays healthy.
+      # Replay cacheable public queries without network access or credentials.
       - name: Offline replay check
         continue-on-error: true
         run: |
@@ -71,6 +74,21 @@ jobs:
         run: node scripts/live-summary.mjs live-results.json >> "$GITHUB_STEP_SUMMARY"
 
       - name: Module health (doctor --live)
+        env:
+          DATA_GOV_API_KEY: ${{ secrets.DATA_GOV_API_KEY }}
+          CENSUS_API_KEY: ${{ secrets.CENSUS_API_KEY }}
+          EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          BEA_API_KEY: ${{ secrets.BEA_API_KEY }}
+          BLS_API_KEY: ${{ secrets.BLS_API_KEY }}
+          NOAA_API_KEY: ${{ secrets.NOAA_API_KEY }}
+          USDA_NASS_API_KEY: ${{ secrets.USDA_NASS_API_KEY }}
+          HUD_USER_TOKEN: ${{ secrets.HUD_USER_TOKEN }}
+          DOL_API_KEY: ${{ secrets.DOL_API_KEY }}
+          USPTO_API_KEY: ${{ secrets.USPTO_API_KEY }}
+          AQS_API_KEY: ${{ secrets.AQS_API_KEY }}
+          AQS_EMAIL: ${{ secrets.AQS_EMAIL }}
+          SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
         if: always()
         continue-on-error: true
         run: |
@@ -84,38 +102,70 @@ jobs:
 
       - name: Upload results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: live-results-${{ github.run_id }}
           path: live-results.json
           retention-days: 30
 
-      # Refresh the upstream API doc mirror. Diffs mean an agency changed
-      # its docs (or moved, like NREL->NLR and FDIC->api.fdic.gov did) —
-      # committed so each change lands as a reviewable diff.
-      - name: Refresh upstream doc mirror
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.refresh_docs)
-        continue-on-error: true
-        run: |
-          sudo apt-get install -y -q poppler-utils >/dev/null  # pdftotext for BEA's PDF guide
-          node scripts/fetch-api-docs.mjs
-          if ! git diff --quiet upstream-docs/; then
-            git config user.name "fedpipe-nightly"
-            git config user.email "actions@users.noreply.github.com"
-            git add upstream-docs/
-            git commit -m "docs: nightly upstream doc mirror refresh
-
-          $(git diff --cached --stat upstream-docs/ | tail -1)"
-            git pull --rebase origin "$GITHUB_REF_NAME" || true
-            git push origin "HEAD:$GITHUB_REF_NAME" || echo "push failed (non-fatal)"
-            {
-              echo "### Upstream doc changes detected"
-              git show --stat --format="" HEAD | head -30
-            } >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "Doc mirror unchanged." >> "$GITHUB_STEP_SUMMARY"
-          fi
-
       - name: Fail if any test failed
         if: steps.live.outcome == 'failure'
         run: exit 1
+
+  mirror-build:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.refresh_docs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: sudo apt-get install -y -q poppler-utils
+      - name: Refresh upstream doc mirror
+        env:
+          EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
+          SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+        run: node scripts/fetch-api-docs.mjs
+      - name: Record changes to the mirror
+        run: |
+          git add --intent-to-add -- upstream-docs/
+          git diff --binary -- upstream-docs/ > "$RUNNER_TEMP/mirror.patch"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: upstream-docs-patch
+          path: ${{ runner.temp }}/mirror.patch
+          if-no-files-found: error
+
+  mirror-commit:
+    needs: mirror-build
+    if: github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: upstream-docs-patch
+          path: ${{ runner.temp }}
+      - name: Commit mirror changes
+        run: |
+          if [ ! -s "$RUNNER_TEMP/mirror.patch" ]; then
+            echo "Doc mirror unchanged." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git apply --index --include='upstream-docs/**' "$RUNNER_TEMP/mirror.patch"
+          git diff --cached --quiet && exit 0
+          git -c user.name="$GITHUB_ACTOR" -c user.email="${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com" commit -m "docs: nightly upstream doc mirror refresh"
+          git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
+          {
+            echo "### Upstream doc changes detected"
+            git show --stat --format="" HEAD
+          } >> "$GITHUB_STEP_SUMMARY"

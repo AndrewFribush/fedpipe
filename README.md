@@ -39,7 +39,7 @@ The live suite skips modules whose required keys are missing and seven bulk-inge
 
 ## Run an investigation
 
-**Which public records connect Hurricane Ian's Florida declaration to notices and federal contracts?** The [example script](examples/hurricane-ian.mjs) queries OpenFEMA, the Federal Register, and Treasury's USAspending API. It needs Node.js 20+ and no API keys.
+**Which public records connect Hurricane Ian's Florida declaration to notices and federal contracts?** The [example script](examples/hurricane-ian.mjs) queries OpenFEMA, the Federal Register, and Treasury's USAspending API. It runs on Node.js 20.19 or later in the 20 series, or Node.js 22.12 and newer, without API keys.
 
 ```bash
 git clone https://github.com/AndrewFribush/fedpipe.git
@@ -88,6 +88,8 @@ VS Code uses the same entry under `servers` in `.vscode/mcp.json`. Keyless sourc
 | `fedpipe --modules finance` | The finance domain plus the server tools |
 
 `find_tools` searches the entire catalog in every mode. `load_modules` accepts module names, domain names, or `all`. If your client does not refresh tool lists after `tools/list_changed`, use `--eager` or preload the agencies you need. Run `fedpipe --list-modules` for the current domains and key requirements.
+
+For HTTP, run `fedpipe --transport httpStream --port 8080` and connect to `http://127.0.0.1:8080/mcp`. The server and Docker image bind to loopback, validate the HTTP Host and any browser Origin, and reject cross-origin requests. Port publishing alone cannot reach the container's loopback listener. Use stdio or an authenticated reverse proxy that can reach the listener on loopback and validates its public Host and Origin before forwarding.
 
 ### Check connectivity
 

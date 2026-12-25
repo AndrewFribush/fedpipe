@@ -24,8 +24,14 @@ if (!existsSync(APIS_DIR)) {
   process.exit(1);
 }
 
+const { discardBody, fetchPublic } = await import("../dist/shared/http.js");
+
 const CONTACT = process.env.SEC_CONTACT_EMAIL ?? "";
-const USER_AGENT = `fedpipe-docs-mirror (https://github.com/AndrewFribush/fedpipe${CONTACT ? `; ${CONTACT}` : ""})`;
+const USER_AGENT = "fedpipe-docs-mirror";
+function docUserAgent(url) {
+  const host = new URL(url).hostname;
+  return CONTACT && (host === "sec.gov" || host.endsWith(".sec.gov")) ? `${USER_AGENT} (${CONTACT})` : USER_AGENT;
+}
 const BROWSER_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 const TIMEOUT_MS = 60_000; // fema.gov doc pages routinely take >30s
 const CONCURRENCY = 6;
@@ -62,6 +68,12 @@ const CRAWLS = [
     githubDir: { owner: "LibraryOfCongress", repo: "api.congress.gov", path: "Documentation" },
   },
 ];
+const GITHUB_API = "https://api.github.com";
+const GITHUB_RAW = new Set(["https://raw.githubusercontent.com"]);
+
+function fetchForMirror(url, headers, origins) {
+  return fetchPublic(url, { headers }, AbortSignal.timeout(TIMEOUT_MS), origins);
+}
 
 // ── Load module metadata → base fetch jobs ──
 
@@ -148,15 +160,15 @@ function slugify(label) {
 
 // ── Fetch one doc ──
 
-async function fetchDoc({ module: mod, label, url }) {
+async function fetchDoc({ module: mod, label, url, origins }) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const res = await fetch(url, {
-        headers: { "User-Agent": attempt === 0 ? USER_AGENT : BROWSER_UA, Accept: "text/html,application/json,text/plain,text/markdown;q=0.9,*/*;q=0.5" },
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-        redirect: "follow",
-      });
+      const res = await fetchForMirror(url, {
+        "User-Agent": attempt === 0 ? docUserAgent(url) : BROWSER_UA,
+        Accept: "text/html,application/json,text/plain,text/markdown;q=0.9,*/*;q=0.5",
+      }, origins);
       if (!res.ok) {
+        discardBody(res);
         // Some agencies bot-block the honest UA; retry once as a browser.
         if ((res.status >= 500 || res.status === 403) && attempt === 0) continue;
         // 403 counts as transient for pruning: from a datacenter IP it almost
@@ -219,43 +231,42 @@ async function crawlJobs() {
         // GitHub directory of markdown files (one level of subdirs followed).
         const { owner, repo, path } = c.githubDir;
         const list = async p => {
-          const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${p}`, {
-            headers: { "User-Agent": USER_AGENT, Accept: "application/vnd.github+json" },
-            signal: AbortSignal.timeout(TIMEOUT_MS),
-          });
+          const res = await fetchForMirror(`${GITHUB_API}/repos/${owner}/${repo}/contents/${p}`,
+            { "User-Agent": USER_AGENT, Accept: "application/vnd.github+json" }, new Set([GITHUB_API]));
           if (!res.ok) throw new Error(`GitHub ${res.status} for ${p}`);
           return res.json();
         };
         for (const entry of await list(path)) {
           if (entry.type === "file" && entry.name.endsWith(".md")) {
-            out.push({ module: c.module, label: `${c.prefix} ${entry.name.replace(/\.md$/, "")}`, url: entry.download_url });
+            out.push({ module: c.module, label: `${c.prefix} ${entry.name.replace(/\.md$/, "")}`, url: entry.download_url, origins: GITHUB_RAW });
           } else if (entry.type === "dir") {
             for (const sub of await list(entry.path)) {
               if (sub.type === "file" && sub.name.endsWith(".md")) {
-                out.push({ module: c.module, label: `${c.prefix} ${entry.name} ${sub.name.replace(/\.md$/, "")}`, url: sub.download_url });
+                out.push({ module: c.module, label: `${c.prefix} ${entry.name} ${sub.name.replace(/\.md$/, "")}`, url: sub.download_url, origins: GITHUB_RAW });
               }
             }
           }
         }
       } else if (c.pages) {
         for (const page of c.pages) {
-          out.push({ module: c.module, label: `${c.prefix} ${page.replace(/[_-]+/g, " ")}`, url: `${c.base}${page}.html` });
+          out.push({ module: c.module, label: `${c.prefix} ${page.replace(/[_-]+/g, " ")}`, url: `${c.base}${page}.html`, origins: new Set([new URL(c.base).origin]) });
         }
       } else {
-        const res = await fetch(c.index, { headers: { "User-Agent": BROWSER_UA }, signal: AbortSignal.timeout(TIMEOUT_MS) });
+        const origins = new Set([new URL(c.index).origin]);
+        const res = await fetchForMirror(c.index, { "User-Agent": BROWSER_UA }, origins);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const html = await res.text();
         const seen = new Set();
         for (const m of html.matchAll(/href="([^"#?]+)"/g)) {
-          let href = m[1];
-          try { href = new URL(href, c.index).pathname + (href.endsWith(".html") || !href.endsWith("/") ? "" : "/"); } catch { continue; }
-          const rel = href.startsWith("/") ? href : `/${href}`;
-          const match = rel.match(c.linkRe) ?? m[1].match(c.linkRe);
+          let href;
+          try { href = new URL(m[1], c.index); } catch { continue; }
+          if (!origins.has(href.origin) || href.username || href.password) continue;
+          const match = href.pathname.match(c.linkRe);
           if (!match) continue;
           const page = match[1];
           if (page === "index" || seen.has(page)) continue;
           seen.add(page);
-          out.push({ module: c.module, label: `${c.prefix} ${page.replace(/[_-]+/g, " ")}`, url: new URL(m[1], c.index).href });
+          out.push({ module: c.module, label: `${c.prefix} ${page.replace(/[_-]+/g, " ")}`, url: href.href, origins });
         }
         if (seen.size === 0) console.warn(`  WARN crawl of ${c.index} matched no links`);
       }
@@ -269,31 +280,44 @@ async function crawlJobs() {
 
 // ── Generators: pages produced by querying the APIs themselves ──
 
-/** Pages made here are committed to a public repo, so an address in an error never carries its key. */
-function withoutSecrets(url) {
-  const u = new URL(url);
-  for (const name of [...u.searchParams.keys()]) if (/key|token|userid|secret/i.test(name)) u.searchParams.set(name, "REMOVED");
-  return u.toString();
-}
-
-async function getJson(url, extraHeaders = {}) {
-  const res = await fetch(url, {
-    headers: { "User-Agent": USER_AGENT, Accept: "application/json", ...extraHeaders },
-    signal: AbortSignal.timeout(TIMEOUT_MS),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status} for ${withoutSecrets(url)}`);
-  return res.json();
+async function getJson(url) {
+  const { hostname, pathname, origin } = new URL(url);
+  const endpoint = `${hostname}${pathname}`;
+  let res;
+  try {
+    res = await fetchForMirror(url, { "User-Agent": USER_AGENT, Accept: "application/json" }, new Set([origin]));
+  } catch {
+    throw new Error(`Request failed for ${endpoint}`);
+  }
+  if (!res.ok) {
+    discardBody(res);
+    throw new Error(`HTTP ${res.status} for ${endpoint}`);
+  }
+  try {
+    return await res.json();
+  } catch {
+    throw new Error(`Invalid JSON for ${endpoint}`);
+  }
 }
 
 async function genEiaRouteMap() {
   const key = process.env.EIA_API_KEY;
-  if (!key) return { mod: "eia", label: "Route Map (live)", url: "https://api.eia.gov/v2/", status: "skipped: EIA_API_KEY not set", body: null };
-  const top = await getJson(`https://api.eia.gov/v2/?api_key=${key}`);
+  const result = { mod: "eia", label: "Route Map (live)", url: "https://api.eia.gov/v2/" };
+  if (!key) return { ...result, status: "skipped: EIA_API_KEY not set", body: null };
+  const request = route => `${result.url}${route}?${new URLSearchParams({ api_key: key })}`;
+  let top;
+  try {
+    top = await getJson(request(""));
+    if (!Array.isArray(top?.response?.routes)) throw new Error("Invalid EIA route index at /v2/");
+  } catch (err) {
+    return { ...result, status: err.message, body: null };
+  }
   const lines = ["The EIA APIv2 route tree, as reported by the API itself (`GET /v2/` and `GET /v2/{route}`)."];
-  for (const r of top.response?.routes ?? []) {
+  for (const r of top.response.routes) {
+    if (!r || !/^[a-z0-9_-]+$/i.test(r.id ?? "")) continue;
     lines.push(`\n## ${r.id} — ${r.name}\n\n${r.description ?? ""}`);
     try {
-      const child = await getJson(`https://api.eia.gov/v2/${r.id}?api_key=${key}`);
+      const child = await getJson(request(r.id));
       const resp = child.response ?? {};
       for (const sub of resp.routes ?? []) lines.push(`- \`${r.id}/${sub.id}\` — ${sub.name}`);
       if (resp.data) lines.push(`- data columns: ${Object.keys(resp.data).map(k => `\`${k}\``).join(", ")}`);
@@ -302,7 +326,7 @@ async function genEiaRouteMap() {
       lines.push(`- (children unavailable: ${err.message})`);
     }
   }
-  return { mod: "eia", label: "Route Map (live)", url: "https://api.eia.gov/v2/", status: "ok", body: lines.join("\n") };
+  return { ...result, status: "ok", body: lines.join("\n").replaceAll(key, "[redacted]") };
 }
 
 async function genSocrataSchemas(mod, host) {

@@ -30,7 +30,7 @@ import { fileURLToPath } from "url";
 import { FastMCP, type Tool, type InputPrompt } from "fastmcp";
 import { z } from "zod";
 import { buildInstructions } from "./server/instructions.js";
-import { capToolOutput, editDistance } from "./server/hardening.js";
+import { capToolOutput, editDistance, MAX_TOOL_OUTPUT_CHARS } from "./server/hardening.js";
 import { moduleToolParameters, registerResolvers } from "./server/resolvers.js";
 import { buildAnalysisPrompts } from "./server/prompts.js";
 import { executeInSandbox } from "./shared/sandbox.js";
@@ -667,9 +667,9 @@ server.addTool({
         .slice(0, 5)
         .filter(x => x.d <= Math.max(3, toolName.length / 2))
         .map(x => x.n);
-      return `Error: tool '${toolName}' not found.` +
+      return capToolOutput(`Error: tool '${toolName}' not found.` +
         (closest.length ? ` Did you mean: ${closest.join(", ")}?` : "") +
-        ` (${names.length} tools available — see tools/list.)`;
+        ` (${names.length} tools available. See tools/list.)`);
     }
 
     await reportProgress({ progress: 0, total: 2 });
@@ -680,14 +680,14 @@ server.addTool({
       const result = await toolFn(toolArgs ?? {});
       rawResult = typeof result === "string" ? result : JSON.stringify(result);
     } catch (err) {
-      return `Error calling '${toolName}': ${(err as Error).message}`;
+      return capToolOutput(`Error calling '${toolName}': ${(err as Error).message}`);
     }
 
     await reportProgress({ progress: 1, total: 2 });
 
     // Execute script in sandbox
-    const { stdout, beforeBytes, afterBytes, reductionPct, error } =
-      await executeInSandbox(rawResult, code);
+    const { stdout, beforeBytes, afterBytes, reductionPct, error, truncated } =
+      await executeInSandbox(rawResult, code, MAX_TOOL_OUTPUT_CHARS - 256);
 
     await reportProgress({ progress: 2, total: 2 });
 
@@ -698,17 +698,16 @@ server.addTool({
         : error;
       const previewLen = Math.min(200, rawResult.length);
       const preview = rawResult.length > 200 ? rawResult.slice(0, 200) + "…" : rawResult;
-      const argsJson = JSON.stringify(toolArgs ?? {});
-      return (
+      return capToolOutput(
         `Script error: ${friendlyError}\n\n` +
-        `Called '${toolName}' with args ${argsJson} — returned ${(beforeBytes / 1024).toFixed(1)}KB. ` +
+        `Called '${toolName}' and received ${(beforeBytes / 1024).toFixed(1)}KB. ` +
         `Fix the script and try again. The DATA variable contains the tool's raw response as a string.\n\n` +
         `DATA preview (first ${previewLen} chars):\n${preview}`
       );
     }
 
-    const tag = `[code-mode: ${(beforeBytes / 1024).toFixed(1)}KB → ${(afterBytes / 1024).toFixed(1)}KB (${reductionPct.toFixed(1)}% reduction)]`;
-    return stdout ? `${stdout}\n\n${tag}` : `(script produced no console.log output)\n${tag}`;
+    const tag = `[code-mode: ${(beforeBytes / 1024).toFixed(1)}KB → ${(afterBytes / 1024).toFixed(1)}KB (${reductionPct.toFixed(1)}% reduction)${truncated ? "; stdout truncated" : ""}]`;
+    return capToolOutput(stdout ? `${stdout}\n\n${tag}` : `(script produced no console.log output)\n${tag}`);
   },
 });
 

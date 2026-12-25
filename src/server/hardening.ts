@@ -109,16 +109,15 @@ export function capToolOutput(text: string): string {
     const arrKey = Array.isArray(env?.data?.rows) ? "rows" : Array.isArray(env?.data?.items) ? "items" : null;
     if (arrKey) {
       const arr = env.data[arrKey];
+      const summary = env.summary ?? "";
       let keep = arr.length;
       while (keep > 1) {
         keep = Math.floor(keep / 2);
         env.data[arrKey] = arr.slice(0, keep);
         env.data.truncated = true;
+        env.summary = `${summary} [output capped: showing ${keep} of ${arr.length} ${arrKey}. Use a smaller page size to recover skipped rows.]`.trim();
         const candidate = JSON.stringify(env);
-        if (candidate.length <= MAX_TOOL_OUTPUT_CHARS) {
-          env.summary = `${env.summary ?? ""} [output capped: showing ${keep} of ${arr.length} ${arrKey}; narrow the query or paginate]`.trim();
-          return JSON.stringify(env);
-        }
+        if (candidate.length <= MAX_TOOL_OUTPUT_CHARS) return candidate;
       }
     } else if (env?.record && typeof env.record === "object") {
       const trimmedKeys: string[] = [];
@@ -171,13 +170,14 @@ export function capToolOutput(text: string): string {
       }
       if (JSON.stringify(env).length <= MAX_TOOL_OUTPUT_CHARS) {
         env.summary = `${env.summary ?? ""} [output capped: trimmed ${trimmedKeys.join(", ")}]`.trim();
-        return JSON.stringify(env);
+        const candidate = JSON.stringify(env);
+        if (candidate.length <= MAX_TOOL_OUTPUT_CHARS) return candidate;
       }
     }
   } catch {
     // not a JSON envelope — fall through to hard truncation
   }
-  return text.slice(0, MAX_TOOL_OUTPUT_CHARS) +
-    `\n…[truncated: response exceeded ${MAX_TOOL_OUTPUT_CHARS} chars — narrow the query]`;
+  const notice = `\n…[truncated: response exceeded ${MAX_TOOL_OUTPUT_CHARS} chars. Narrow the query.]`;
+  return text.slice(0, MAX_TOOL_OUTPUT_CHARS - notice.length) + notice;
 }
 

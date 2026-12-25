@@ -54,6 +54,8 @@ export interface Complaint {
 
 /** Complaint Search Result. */
 export interface ComplaintSearchResult {
+  timed_out?: boolean;
+  _shards?: { failed?: number };
   hits: {
     total: number | { value: number; relation: string };
     hits: Array<{
@@ -66,6 +68,8 @@ export interface ComplaintSearchResult {
     last_updated?: string;
     last_indexed?: string;
     license?: string;
+    break_points?: Record<string, [string | number, string | number]>;
+    resolvedCompany?: string;
     [key: string]: unknown;
   };
   [key: string]: unknown;
@@ -117,8 +121,8 @@ export const AGG_FIELDS = {
 /**
  * Search consumer complaints with filters.
  * Note: The `company` parameter requires the exact official name (e.g. "WELLS FARGO & COMPANY").
- * If an exact company match returns 0 results, automatically retries using `search_term` for
- * a fuzzy match across all fields.
+ * If an exact company match returns zero results, checks company suggestions
+ * for a unique case-insensitive exact name and retries the company filter.
  *
  * Example:
  *   const data = await searchComplaints({ product: "Mortgage", state: "CA", size: 25 });
@@ -145,6 +149,7 @@ export async function searchComplaints(opts: {
   zip_code?: string;
   size?: number;
   frm?: number;
+  page?: number;
   sort?: string;
   field?: string;
   no_aggs?: boolean;
@@ -155,20 +160,30 @@ export async function searchComplaints(opts: {
 
   const result = await client.get<ComplaintSearchResult>("/", params);
 
-  // If company filter returned 0 results, retry with search_term for fuzzy matching
-  const total = typeof result.hits?.total === "object" ? result.hits.total.value : result.hits?.total ?? 0;
-  if (total === 0 && opts.company && !opts.search_term) {
-    const retryParams = { ...params };
-    delete retryParams.company;
-    retryParams.search_term = opts.company;
-    const retryResult = await client.get<ComplaintSearchResult>("/", retryParams);
-    const retryTotal = typeof retryResult.hits?.total === "object" ? retryResult.hits.total.value : retryResult.hits?.total ?? 0;
-    if (retryTotal > 0) {
-      return retryResult;
+  const total = complaintTotal(result);
+  if (total.value === 0 && opts.company) {
+    const normalize = (company: string) => company.trim().toUpperCase();
+    const suggestions = await suggestCompany(opts.company);
+    const matches = [...new Set(suggestions.filter(company => normalize(company) === normalize(opts.company!)))];
+    if (matches.length === 1 && matches[0] !== opts.company) {
+      const retry = await client.get<ComplaintSearchResult>("/", { ...params, company: matches[0] });
+      complaintTotal(retry);
+      return { ...retry, _meta: { ...retry._meta, resolvedCompany: matches[0] } };
     }
   }
 
   return result;
+}
+
+/** Validate the search envelope and preserve whether the source count is exact. */
+export function complaintTotal(result: ComplaintSearchResult): { value: number; exact: boolean } {
+  if (result?.timed_out || result?._shards?.failed) throw new Error("CFPB: source returned partial complaint results");
+  const raw = result?.hits?.total;
+  const value = typeof raw === "number" ? raw : raw?.value;
+  if (value === undefined || !Number.isSafeInteger(value) || value < 0 || !Array.isArray(result.hits?.hits)) {
+    throw new Error("CFPB: unexpected complaint search response shape");
+  }
+  return { value, exact: typeof raw === "number" || raw.relation === "eq" };
 }
 
 /**
@@ -263,8 +278,7 @@ export async function getStateComplaints(opts?: {
   timely?: string;
 }): Promise<unknown> {
   // CFPB removed /geo/states. The supported search endpoint supplies the
-  // state facet when aggregations are enabled. Keep company filters exact;
-  // the search helper's fuzzy retry would change the population being counted.
+  // state facet when aggregations are enabled. Keep company filters exact.
   return client.get<ComplaintSearchResult>("/", qp({ ...opts, size: 0, no_aggs: false }));
 }
 
@@ -275,10 +289,14 @@ export async function getStateComplaints(opts?: {
  *   const suggestions = await suggestCompany("wells");
  */
 export async function suggestCompany(text: string, size?: number): Promise<SuggestResult> {
-  return client.get<SuggestResult>("/_suggest_company/", {
+  const result = await client.get<SuggestResult>("/_suggest_company/", {
     text,
     size: size ?? 10,
   });
+  if (!Array.isArray(result) || result.some(company => typeof company !== "string")) {
+    throw new Error("CFPB: unexpected company suggestions response");
+  }
+  return result;
 }
 
 /**

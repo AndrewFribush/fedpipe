@@ -80,8 +80,17 @@ const SAFE_REDIRECT_HEADERS = ["accept", "range"];
 
 export const SENSITIVE_FIELD = /^(?:.*(?:key|token|secret|password|credential|signature|authorization|cookie|email)s?|sig|auth)$/i;
 
-export async function fetchPublic(input: string, initial: RequestInit, signal: AbortSignal): Promise<Response> {
-  let url = checkedUrl(input);
+export async function fetchPublic(
+  input: string, initial: RequestInit, signal: AbortSignal, httpsOrigins?: ReadonlySet<string>,
+): Promise<Response> {
+  const checkDestination = (value: string, base?: URL) => {
+    const target = checkedUrl(value, base);
+    if (httpsOrigins && (target.protocol !== "https:" || !httpsOrigins.has(target.origin))) {
+      throw new HttpFailure("upstream destination outside the allowed HTTPS origins");
+    }
+    return target;
+  };
+  let url = checkDestination(input);
   let init = initial;
   const queryCredentials = new Set([...url.searchParams].filter(([key, value]) => value && SENSITIVE_FIELD.test(key)).map(([, value]) => value));
   for (let redirects = 0; ; redirects++) {
@@ -98,7 +107,7 @@ export async function fetchPublic(input: string, initial: RequestInit, signal: A
     if (!REDIRECT_CODES.has(response.status) || !location) return response;
     discardBody(response);
     if (redirects === 4) throw new HttpFailure("upstream redirect limit exceeded");
-    const next = checkedUrl(location, url);
+    const next = checkDestination(location, url);
     if (url.protocol === "https:" && next.protocol !== "https:") throw new HttpFailure("blocked upstream destination downgrade");
     const method = init.method ?? "GET";
     const rewrite = (response.status === 303 && method !== "HEAD") ||
@@ -160,6 +169,7 @@ export async function readBody(response: Response, maximum: number, signal: Abor
     throw new HttpFailure("upstream response body is incomplete");
   } finally {
     signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
   }
 }
 

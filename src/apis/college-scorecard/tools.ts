@@ -7,15 +7,34 @@ import type { Tool } from "fastmcp";
 import {
   searchSchools,
   getSchoolById,
+  scorecardSchoolName,
+  type ScorecardResponse,
   querySchools,
   getMostExpensive,
   getHighestEarners,
   getHighestGraduationRates,
-  POPULAR_FIELDS,
   OWNERSHIP,
-  DEGREE_TYPES,
 } from "./sdk.js";
-import { tableResponse, listResponse, emptyResponse } from "../../shared/response.js";
+import { tableResponse, emptyResponse } from "../../shared/response.js";
+
+const schoolMetrics = {
+  unit: "institution",
+  sourceStatus: "ok",
+  dataVintage: "latest available per Scorecard metric",
+  earnings: { unit: "USD", yearsAfterEntry: [6, 10] },
+  costAndDebtUnit: "USD",
+};
+
+function schoolPage(result: ScorecardResponse) {
+  const { results, metadata } = result;
+  if (!Array.isArray(results) || !Number.isSafeInteger(metadata?.total) || metadata.total < results.length ||
+      (metadata.total > 0 && !results.length)) throw new Error("College Scorecard: invalid school results or metadata");
+  return { rows: results.map(formatSchool), total: metadata.total, returned: results.length };
+}
+
+function formatRate(value: unknown): string | null {
+  return typeof value === "number" && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : null;
+}
 
 function formatSchool(r: Record<string, unknown>) {
   return {
@@ -24,18 +43,15 @@ function formatSchool(r: Record<string, unknown>) {
     state: r["school.state"],
     city: r["school.city"],
     ownership: (OWNERSHIP as Record<number, string>)[r["school.ownership"] as number] ?? r["school.ownership"],
-    admissionRate: r["latest.admissions.admission_rate.overall"] != null
-      ? `${(Number(r["latest.admissions.admission_rate.overall"]) * 100).toFixed(1)}%` : null,
+    admissionRate: formatRate(r["latest.admissions.admission_rate.overall"]),
     tuitionInState: r["latest.cost.tuition.in_state"],
     tuitionOutOfState: r["latest.cost.tuition.out_of_state"],
     avgNetPrice: r["latest.cost.avg_net_price.overall"],
-    graduationRate: r["latest.completion.rate_suppressed.overall"] != null
-      ? `${(Number(r["latest.completion.rate_suppressed.overall"]) * 100).toFixed(1)}%` : null,
+    graduationRate: formatRate(r["latest.completion.rate_suppressed.overall"]),
     medianEarnings10yr: r["latest.earnings.10_yrs_after_entry.median"],
     medianEarnings6yr: r["latest.earnings.6_yrs_after_entry.median"],
     medianDebt: r["latest.aid.median_debt.completers.overall"],
-    pellGrantRate: r["latest.aid.pell_grant_rate"] != null
-      ? `${(Number(r["latest.aid.pell_grant_rate"]) * 100).toFixed(1)}%` : null,
+    pellGrantRate: formatRate(r["latest.aid.pell_grant_rate"]),
     studentSize: r["latest.student.size"],
   };
 }
@@ -45,7 +61,7 @@ export const tools: Tool<any, any>[] = [
     name: "scorecard_search",
     description:
       "Search U.S. colleges and universities from the College Scorecard.\n" +
-      "Returns tuition, admission rate, graduation rate, median earnings after graduation, student debt.\n\n" +
+      "Returns tuition, admission rate, graduation rate, median earnings in USD six and ten years after entry, student debt.\n\n" +
       "Search by name, state, or school type. Sort by cost, earnings, or graduation rate.",
     annotations: { title: "College Scorecard: Search Schools", readOnlyHint: true },
     parameters: z.object({
@@ -56,12 +72,9 @@ export const tools: Tool<any, any>[] = [
       per_page: z.number().int().max(100).default(20).describe("Results per page (default 20, max 100)"),
     }),
     execute: async ({ name, state, ownership, sort, per_page }) => {
-      const data = await searchSchools({ name, state, ownership, sort, perPage: per_page });
-      if (!data.results?.length) return emptyResponse(`No schools found${name ? ` matching "${name}"` : ""}.`);
-      return tableResponse(
-        `College Scorecard: ${data.metadata.total} schools found, showing ${data.results.length}`,
-        { rows: data.results.map(formatSchool), total: data.metadata.total },
-      );
+      const page = schoolPage(await searchSchools({ name, state, ownership, sort, perPage: per_page }));
+      const meta = { ...schoolMetrics, returned: page.returned, hasMore: page.total > page.returned };
+      return tableResponse(`College Scorecard: ${page.total} schools found, showing ${page.returned}`, { ...page, meta });
     },
   },
 
@@ -69,22 +82,40 @@ export const tools: Tool<any, any>[] = [
     name: "scorecard_compare",
     description:
       "Compare specific colleges side-by-side on cost, graduation rate, earnings, and debt.\n" +
-      "Provide school names to search and compare.",
+      "Provide institution names or numeric Scorecard IDs. When a name is ambiguous, use the reported IDs.",
     annotations: { title: "College Scorecard: Compare Schools", readOnlyHint: true },
     parameters: z.object({
-      schools: z.string().describe("Comma-separated school names to compare: 'Harvard,MIT,Stanford' or 'Ohio State,Michigan'"),
+      schools: z.string().describe("Comma-separated institution names or numeric Scorecard IDs: 'Harvard,MIT,Stanford' or 'Ohio State,Michigan'"),
     }),
     execute: async ({ schools }) => {
       const names = schools.split(",").map((s: string) => s.trim()).filter(Boolean);
       const results = await Promise.all(
         names.map(async (n: string) => {
-          const data = await searchSchools({ name: n, perPage: 1 });
-          return data.results?.[0] ? formatSchool(data.results[0]) : { name: n, error: "Not found" };
+          const numericId = /^\d+$/.test(n) ? Number(n) : undefined;
+          if (numericId !== undefined && !Number.isSafeInteger(numericId)) throw new Error("Invalid Scorecard ID");
+          const data = numericId === undefined ? await searchSchools({ name: n, perPage: 100 }) : await getSchoolById(numericId);
+          schoolPage(data);
+          const normalized = (value: unknown) => String(value ?? "").trim().toLowerCase();
+          const exact = numericId === undefined
+            ? data.results.filter(row => normalized(row["school.name"]) === normalized(scorecardSchoolName(n)))
+            : data.results.filter(row => row.id === numericId);
+          const complete = data.metadata.total === data.results.length;
+          const candidates = exact.length && complete ? exact : data.results;
+          if (complete && candidates.length === 1 && (numericId === undefined || exact.length === 1)) {
+            return formatSchool(candidates[0]);
+          }
+          if (!candidates.length) return { name: n, error: "Not found" };
+          return {
+            name: n, error: "Ambiguous institution; retry with a Scorecard ID",
+            candidateCount: complete ? candidates.length : data.metadata.total,
+            candidates: candidates.slice(0, 10).map(row => ({ id: row.id, name: row["school.name"], state: row["school.state"] })),
+            candidatesTruncated: !complete || candidates.length > 10,
+          };
         })
       );
       return tableResponse(
-        `Comparing ${results.length} schools`,
-        { rows: results },
+        `Resolved ${results.filter(row => !("error" in row)).length} of ${results.length} requested institutions`,
+        { rows: results, meta: schoolMetrics },
       );
     },
   },
@@ -92,7 +123,7 @@ export const tools: Tool<any, any>[] = [
   {
     name: "scorecard_top",
     description:
-      "Get top-ranked colleges by earnings, graduation rate, or lowest cost.\n" +
+      "Get top-ranked colleges by earnings, graduation rate, or highest out-of-state tuition.\n" +
       "Rankings: 'earnings' (highest median pay 10yr after entry), 'graduation' (highest completion rate), 'expensive' (highest tuition)",
     annotations: { title: "College Scorecard: Rankings", readOnlyHint: true },
     parameters: z.object({
@@ -102,21 +133,11 @@ export const tools: Tool<any, any>[] = [
       per_page: z.number().int().max(100).default(20).describe("Number of schools (default 20)"),
     }),
     execute: async ({ ranking, state, ownership, per_page }) => {
-      let data;
-      if (ranking === "earnings") {
-        data = await getHighestEarners({ ownership, perPage: per_page });
-      } else if (ranking === "graduation") {
-        data = await getHighestGraduationRates({ state, perPage: per_page });
-      } else if (ranking === "expensive") {
-        data = await getMostExpensive({ ownership, perPage: per_page });
-      } else {
-        data = await getHighestEarners({ ownership, perPage: per_page });
-      }
-      if (!data.results?.length) return emptyResponse(`No schools found for "${ranking}" ranking.`);
-      return tableResponse(
-        `Top schools by ${ranking}: ${data.results.length} schools`,
-        { rows: data.results.map(formatSchool), meta: { ranking } },
-      );
+      const rank = { earnings: getHighestEarners, graduation: getHighestGraduationRates, expensive: getMostExpensive } as const;
+      const page = schoolPage(await rank[ranking as keyof typeof rank]({ state, ownership, perPage: per_page }));
+      return tableResponse(`Top schools by ${ranking}: showing ${page.returned} of ${page.total}`, {
+        ...page, meta: { ...schoolMetrics, ranking, state, ownership, returned: page.returned, hasMore: page.total > page.returned },
+      });
     },
   },
 
@@ -128,7 +149,7 @@ export const tools: Tool<any, any>[] = [
       "- 'latest.admissions.admission_rate.overall__range=0..0.10' (schools with <10% admission rate)\n" +
       "- 'latest.cost.tuition.in_state__range=..5000' (tuition under $5K)\n" +
       "- 'school.degrees_awarded.predominant=3' (bachelor's-granting)\n" +
-      "- 'latest.earnings.10_yrs_after_entry.median__range=80000..' (high-earning graduates)",
+      "- 'latest.earnings.10_yrs_after_entry.median__range=80000..' (high median earnings ten years after entry)",
     annotations: { title: "College Scorecard: Advanced Query", readOnlyHint: true },
     parameters: z.object({
       filters: z.string().describe("Semicolon-separated filter params: 'school.state=CA;latest.admissions.admission_rate.overall__range=0..0.20;school.degrees_awarded.predominant=3'"),
@@ -151,12 +172,10 @@ export const tools: Tool<any, any>[] = [
       }
       if (sort) params.sort = sort;
       if (per_page) params.per_page = per_page;
-      const data = await querySchools(params);
-      if (!data.results?.length) return emptyResponse("No schools found matching the filters.");
-      return tableResponse(
-        `College Scorecard query: ${data.metadata.total} schools found, showing ${data.results.length}`,
-        { rows: data.results.map(formatSchool), total: data.metadata.total },
-      );
+      const page = schoolPage(await querySchools(params));
+      return tableResponse(`College Scorecard query: ${page.total} schools found, showing ${page.returned}`, {
+        ...page, meta: { ...schoolMetrics, returned: page.returned, hasMore: page.total > page.returned },
+      });
     },
   },
 ];
