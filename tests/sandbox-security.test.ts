@@ -207,3 +207,28 @@ describe("Allowed operations work correctly", () => {
     expect(result.reductionPct).toBeGreaterThan(0);
   });
 });
+
+it("caps output even when the sandbox reuses a small guest allocation", async () => {
+  const result = await executeInSandbox("[]", `
+    const line = "x".repeat(8192);
+    for (let i = 0; i < 100; i++) console.log(line);
+  `);
+  expect(result.error).toMatch(/output limit/i);
+  expect(result.stdout).toBe("");
+});
+
+it("caps the script before passing it to the runtime", async () => {
+  const result = await executeInSandbox("[]", " ".repeat(512 * 1024));
+  expect(result.error).toMatch(/script too large/i);
+});
+
+it("bounds the number of concurrent sandbox workers", async () => {
+  const pending = [executeInSandbox("[]", "console.log(1)"), executeInSandbox("[]", "console.log(2)")];
+  try {
+    const extra = await executeInSandbox("[]", "console.log(3)");
+    expect(extra.error).toMatch(/sandbox is busy/i);
+  } finally {
+    await Promise.all(pending);
+  }
+  expect((await executeInSandbox("[]", "console.log(4)")).stdout).toBe("4");
+});

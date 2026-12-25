@@ -57,10 +57,10 @@ describe("client: empty and 204 responses", () => {
     await expect(client.get("/a")).resolves.toBeNull();
   });
 
-  it("returns null for a 200 with an empty body", async () => {
+  it("rejects a 200 with an empty body", async () => {
     stubFetch("", 200);
     const client = createTestClient("tempty");
-    await expect(client.get("/b")).resolves.toBeNull();
+    await expect(client.get("/b")).rejects.toThrow(/not valid JSON/);
   });
 
   it("still parses a normal JSON body", async () => {
@@ -69,10 +69,10 @@ describe("client: empty and 204 responses", () => {
     await expect(client.get("/c")).resolves.toEqual({ data: [{ id: 1 }] });
   });
 
-  it("surfaces a whitespace-only body as null rather than a parse error", async () => {
+  it("rejects whitespace-only bodies", async () => {
     stubFetch("   \n");
     const client = createTestClient("tws");
-    await expect(client.get("/d")).resolves.toBeNull();
+    await expect(client.get("/d")).rejects.toThrow(/not valid JSON/);
   });
 
   it("explains empty bodies for clients without emptyBodyAsNull", async () => {
@@ -113,10 +113,10 @@ describe("dol sdk: {data: [...]} envelope unwrapping", () => {
     expect(rows[0].activity_nr).toBe(7);
   });
 
-  it("returns [] when the envelope carries no data key", async () => {
+  it("rejects an envelope with no data key", async () => {
     stubFetch('{"meta":{"count":0}}');
     const { getOshaAccidents } = await import("../src/apis/dol/sdk.js");
-    await expect(getOshaAccidents({ state: "LA" })).resolves.toEqual([]);
+    await expect(getOshaAccidents({ state: "LA" })).rejects.toThrow(/upstream JSON shape/);
   });
 });
 

@@ -105,7 +105,7 @@
   },
   "homepage": "https://github.com/AndrewFribush/fedpipe#readme",
   "engines": {
-    "node": ">=20.0.0"
+    "node": "^20.19.0 || >=22.12.0"
   },
   "type": "module",
   "overridesNotes": {
@@ -125,16 +125,21 @@
   },
   "overrides": {
     "esbuild": "^0.25.0",
-    "vite": "^6.4.2"
+    "vite": "^6.4.2",
+    "cross-spawn": "^7.1.2",
+    "@hono/node-server": "~2.1.13",
+    "@apidevtools/swagger-parser": "13.0.0"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "dotenv": "^17.3.1",
-    "fast-xml-parser": "^5.5.11",
-    "fastmcp": "^3.35.0",
+    "fast-xml-parser": "^5.12.2",
+    "fastmcp": "^4.30.43",
     "he": "^1.2.0",
-    "mdb-reader": "^3.2.0",
+    "mdb-reader": "^4.0.0",
     "quickjs-emscripten": "^0.32.0",
-    "zod": "^4.3.6"
+    "undici": "^6.29.2",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/he": "^1.2.3",

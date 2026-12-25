@@ -61,6 +61,15 @@ export interface TimeseriesStats {
   trend: "increasing" | "decreasing" | "stable" | "volatile" | null;
 }
 
+function collectionTotal(rows: unknown, total?: number): number {
+  if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== "object") ||
+      (total !== undefined && (!Number.isSafeInteger(total) || total < rows.length))) {
+    throw new Error("Unexpected response shape for rows or items");
+  }
+  if (!rows.length && total) throw new Error("Unexpected response shape: advertised results without rows");
+  return total ?? rows.length;
+}
+
 interface ColumnarData {
   columns: string[];
   rows: (string | number | boolean | null)[][];
@@ -271,9 +280,9 @@ export function timeseriesResponse(summary: string, opts: {
   meta?: Record<string, unknown>;
 }): string {
   const { rows, dateKey, valueKey, extraFields, maxRows = DEFAULT_MAX_ROWS, meta } = opts;
-  const total = opts.total ?? rows.length;
+  const total = collectionTotal(rows, opts.total);
 
-  if (!rows.length) return emptyResponse(summary);
+  if (!rows.length) return emptyResponse(summary, meta);
 
   // Compute stats from ALL rows (before truncation)
   const stats = computeStats(rows, dateKey, valueKey);
@@ -314,9 +323,9 @@ export function tableResponse(summary: string, opts: {
   meta?: Record<string, unknown>;
 }): string {
   const { rows, columns, maxRows = DEFAULT_MAX_ROWS, meta } = opts;
-  const total = opts.total ?? rows.length;
+  const total = collectionTotal(rows, opts.total);
 
-  if (!rows.length) return emptyResponse(summary);
+  if (!rows.length) return emptyResponse(summary, meta);
 
   const columnar = toColumnar(rows, columns, maxRows);
 
@@ -364,9 +373,9 @@ export function listResponse(summary: string, opts: {
   meta?: Record<string, unknown>;
 }): string {
   const { items, maxItems = DEFAULT_MAX_ITEMS, meta } = opts;
-  const total = opts.total ?? items.length;
+  const total = collectionTotal(items, opts.total);
 
-  if (!items.length) return emptyResponse(summary);
+  if (!items.length) return emptyResponse(summary, meta);
 
   const truncated = items.length > maxItems;
   const sliced = truncated ? items.slice(0, maxItems) : items;
@@ -389,8 +398,8 @@ export function listResponse(summary: string, opts: {
 /**
  * Empty/no-result response — consistent across all modules.
  */
-export function emptyResponse(message: string): string {
-  return JSON.stringify({ summary: message, dataType: "empty", data: null });
+export function emptyResponse(message: string, meta?: Record<string, unknown>): string {
+  return JSON.stringify({ summary: message, dataType: "empty", data: null, ...(meta && { meta: stripNulls(meta) }) });
 }
 
 // ─── HTML Sanitization ───────────────────────────────────────────────

@@ -4,7 +4,7 @@
 
 import { z } from "zod";
 import type { Tool } from "fastmcp";
-import { searchOrgs, getOrg, datasetInfo, SUBSECTION } from "./sdk.js";
+import { searchOrgs, findOrg, datasetInfo, SUBSECTION } from "./sdk.js";
 import type { ExemptOrg } from "./sdk.js";
 import { listResponse, recordResponse, emptyResponse } from "../../shared/response.js";
 import { describeEnum } from "../../shared/enum-utils.js";
@@ -41,11 +41,11 @@ export const tools: Tool<any, any>[] = [
       if (!args.name && !args.state && !args.subsection && !args.ntee) {
         return emptyResponse("Provide at least one of: name, state, subsection, or ntee.");
       }
-      const { rows, total } = await searchOrgs({ name: args.name, state: args.state, subsection: args.subsection, nteePrefix: args.ntee, limit: args.limit });
-      if (!rows.length) return emptyResponse("No exempt organizations match. Names are UPPERCASE as filed; try a shorter fragment.");
+      const { rows, total, ...status } = await searchOrgs({ name: args.name, state: args.state, subsection: args.subsection, nteePrefix: args.ntee, limit: args.limit });
+      if (!rows.length) return emptyResponse("No exempt organizations match. Names are UPPERCASE as filed; try a shorter fragment.", { ...status });
       return listResponse(
         `${total.toLocaleString()} exempt org(s) match, showing ${rows.length} by revenue`,
-        { items: rows.map(brief), total },
+        { items: rows.map(brief), total, meta: { ...status } },
       );
     },
   },
@@ -58,11 +58,12 @@ export const tools: Tool<any, any>[] = [
       ein: z.string().describe("9-digit EIN, with or without dash — e.g. '94-3242767'"),
     }),
     execute: async (args) => {
-      const o = await getOrg(args.ein);
-      if (!o) return emptyResponse(`No exempt-org registry record for EIN ${args.ein}. It may not be tax-exempt, or the EIN is wrong — try eo_search by name.`);
+      const { data: o, status } = await findOrg(args.ein);
+      if (!o) return emptyResponse(`No registry record for EIN ${args.ein} in the local IRS index. Try eo_search by name.`, { ...status });
       return recordResponse(
         `${o.name} — ${o.subsection}, EIN ${o.ein}${o.rulingYear ? `, IRS ruling ${o.rulingYear}` : ""}${o.revenue != null ? `, revenue ${fmtUsd(o.revenue)}` : ""}`,
         { ...o, revenue: fmtUsd(o.revenue), assets: fmtUsd(o.assets), income: fmtUsd(o.income), next: `nonprofit_financials(ein='${o.ein}')` },
+        { ...status },
       );
     },
   },

@@ -13,7 +13,7 @@
  * SNAPSHOT_URL when a newer FedScope Employment Cube is posted.
  */
 
-import { unzipEntries } from "../../shared/bulk.js";
+import { bulkDownload, bulkSnapshot, requireColumns, unzipEntries } from "../../shared/bulk.js";
 
 // FedScope Employment Cube — March 2025 (posted 2025-07-01).
 const SNAPSHOT_URL = "https://www.opm.gov/data/datasets/Files/753/bc88ce69-1bbe-406f-9441-3c5153014616.zip";
@@ -28,13 +28,13 @@ const MEMO_TTL = 24 * 60 * 60 * 1000;
 
 interface AgencyRow { datecode: string; agency: string; subAgency: string; state: string; stateName: string; count: number; avgSalary: number; avgLos: number }
 interface OccRow { datecode: string; family: string; occupation: string; count: number; avgSalary: number; avgLos: number }
-interface Loaded { agency: AgencyRow[]; occupation: OccRow[]; latest: string; at: number }
-let memo: Loaded | null = null;
+interface Loaded { agency: AgencyRow[]; occupation: OccRow[]; latest: string }
 
 /** Parse a tab-delimited FedScope table into header-keyed rows. */
-function parseTsv(text: string): Record<string, string>[] {
+function parseTsv(text: string, fields: string[]): Record<string, string>[] {
   const lines = text.split(/\r?\n/);
   const header = (lines.shift() ?? "").split("\t").map(h => h.trim());
+  requireColumns(header, fields);
   const out: Record<string, string>[] = [];
   for (const line of lines) {
     if (!line.trim()) continue;
@@ -48,27 +48,25 @@ function parseTsv(text: string): Record<string, string>[] {
 
 const num = (v: string) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
 
-async function load(): Promise<Loaded> {
-  if (memo && Date.now() - memo.at < MEMO_TTL) return memo;
-  const res = await fetch(SNAPSHOT_URL, { headers: HEADERS });
-  if (!res.ok) throw new Error(`opm: download failed (HTTP ${res.status})`);
-  const entries = unzipEntries(Buffer.from(await res.arrayBuffer()), [AGENCY_FILE, OCC_FILE]);
+const snapshot = bulkSnapshot(async (): Promise<Loaded> => {
+  const { buffer } = await bulkDownload(SNAPSHOT_URL, { headers: HEADERS }, 32 * 1024 * 1024);
+  const entries = unzipEntries(buffer, [AGENCY_FILE, OCC_FILE]);
   const agencyRaw = entries.get(AGENCY_FILE);
   const occRaw = entries.get(OCC_FILE);
   if (!agencyRaw || !occRaw) throw new Error("opm: expected FedScope summary tables in the archive");
 
-  const agency: AgencyRow[] = parseTsv(agencyRaw.toString("utf8")).map(r => ({
+  const agency: AgencyRow[] = parseTsv(agencyRaw.toString("utf8"), ["DATECODE", "AGYT", "EMPCOUNT"]).map(r => ({
     datecode: r.DATECODE, agency: r.AGYT ?? "", subAgency: r.AGYSUBT ?? "", state: r.STATE ?? "", stateName: r.STATET ?? "",
     count: num(r.EMPCOUNT), avgSalary: num(r.AVGSAL), avgLos: num(r.AVGLOS),
   }));
-  const occupation: OccRow[] = parseTsv(occRaw.toString("utf8")).map(r => ({
+  const occupation: OccRow[] = parseTsv(occRaw.toString("utf8"), ["DATECODE", "OCCT", "EMPCOUNT"]).map(r => ({
     datecode: r.DATECODE, family: r.OCCFAMT ?? "", occupation: r.OCCT ?? "",
     count: num(r.EMPCOUNT), avgSalary: num(r.AVGSAL), avgLos: num(r.AVGLOS),
   }));
   const latest = agency.reduce((m, r) => (r.datecode > m ? r.datecode : m), "");
-  memo = { agency, occupation, latest, at: Date.now() };
-  return memo;
-}
+  if (!latest || !occupation.length) throw new Error("opm: empty dataset");
+  return { agency, occupation, latest };
+}, MEMO_TTL);
 
 /** Weighted average of a count-weighted metric. */
 const wavg = (rows: { count: number; avgSalary: number }[]) => {
@@ -103,7 +101,7 @@ const AGENCY_ALIASES: Record<string, string> = {
 
 /** Federal workforce for agencies whose name matches `name` (latest period). */
 export async function agencyWorkforce(name: string): Promise<AgencyWorkforce[]> {
-  const { agency, latest } = await load();
+  const { agency, latest } = await snapshot.get();
   const key = name.trim().toUpperCase();
   const q = (AGENCY_ALIASES[key] ?? name).toUpperCase();
   const hits = agency.filter(r => r.datecode === latest && r.agency.toUpperCase().includes(q));
@@ -124,7 +122,7 @@ export interface OccupationWorkforce { occupation: string; family: string; emplo
 
 /** Federal workforce for occupations whose title matches `name`. */
 export async function occupationWorkforce(name: string): Promise<OccupationWorkforce[]> {
-  const { occupation, latest } = await load();
+  const { occupation, latest } = await snapshot.get();
   const q = name.toUpperCase();
   return occupation
     .filter(r => r.datecode === latest && r.occupation.toUpperCase().includes(q))
@@ -133,5 +131,5 @@ export async function occupationWorkforce(name: string): Promise<OccupationWorkf
 }
 
 export function clearCache(): void {
-  memo = null;
+  snapshot.clear();
 }

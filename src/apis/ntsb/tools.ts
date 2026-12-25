@@ -4,7 +4,7 @@
 
 import { z } from "zod";
 import type { Tool } from "fastmcp";
-import { accidentsByNNumber, searchAccidents, datasetInfo } from "./sdk.js";
+import { findAccidentsByNNumber, searchAccidents, datasetInfo } from "./sdk.js";
 import type { Accident } from "./sdk.js";
 import { listResponse, recordResponse, emptyResponse } from "../../shared/response.js";
 
@@ -32,12 +32,12 @@ export const tools: Tool<any, any>[] = [
       n_number: z.string().describe("Tail number, with or without the leading 'N' — e.g. 'N530NA'"),
     }),
     execute: async (args) => {
-      const rows = await accidentsByNNumber(args.n_number);
-      if (!rows.length) return emptyResponse(`No NTSB events for ${args.n_number.toUpperCase()} in the 2008-present extract. Older events are in separate NTSB archives.`);
+      const { data: rows, status } = await findAccidentsByNNumber(args.n_number);
+      if (!rows.length) return emptyResponse(`No NTSB events for ${args.n_number.toUpperCase()} in the 2008-present extract. Older events are in separate NTSB archives.`, { ...status });
       const fatal = rows.filter(r => r.injuryLevel === "fatal").length;
       return listResponse(
         `${rows.length} NTSB event(s) for ${rows[0].nNumber}${fatal ? `, ${fatal} fatal` : ""}`,
-        { items: rows.map(brief), total: rows.length },
+        { items: rows.map(brief), total: rows.length, meta: { ...status } },
       );
     },
   },
@@ -58,11 +58,11 @@ export const tools: Tool<any, any>[] = [
       if (!args.make && !args.model && !args.state && !args.year && !args.fatal_only) {
         return emptyResponse("Provide at least one of: make, model, state, year, or fatal_only.");
       }
-      const { rows, total } = await searchAccidents({ make: args.make, model: args.model, state: args.state, year: args.year, fatalOnly: args.fatal_only, limit: args.limit });
-      if (!rows.length) return emptyResponse("No NTSB events match the criteria (2008-present extract).");
+      const { rows, total, ...status } = await searchAccidents({ make: args.make, model: args.model, state: args.state, year: args.year, fatalOnly: args.fatal_only, limit: args.limit });
+      if (!rows.length) return emptyResponse("No NTSB events match the criteria (2008-present extract).", { ...status });
       return listResponse(
         `${total.toLocaleString()} NTSB event(s) match, showing ${rows.length} (newest first)`,
-        { items: rows.map(brief), total },
+        { items: rows.map(brief), total, meta: { ...status } },
       );
     },
   },

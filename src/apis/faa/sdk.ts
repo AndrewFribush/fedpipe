@@ -14,9 +14,9 @@
  * Source: {@link https://www.faa.gov/licenses_certificates/aircraft_certification/aircraft_registry/releasable_aircraft_download}
  */
 
-import { existsSync, renameSync, rmSync, readdirSync, statSync } from "node:fs";
+import { readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { bulkCacheDir, openSqlite, unzipEntries, csvRecords, type SqliteDb } from "../../shared/bulk.js";
+import { bulkCacheDir, bulkDownload, bulkSourceDate, ensureBulkDb, literalLike, unzipEntries, csvRecords, requireColumns, type BulkStatus, type SqliteDb } from "../../shared/bulk.js";
 
 const URL = "https://registry.faa.gov/database/ReleasableAircraft.zip";
 // The CDN rejects requests without a browser-like UA/Accept.
@@ -43,11 +43,9 @@ function headerIndex(fields: string[]): Record<string, number> {
 
 // ─── Ingest ──────────────────────────────────────────────────────────
 
-async function buildDb(dbPath: string, lastModified: string): Promise<void> {
-  const res = await fetch(URL, { headers: HEADERS });
-  if (!res.ok) throw new Error(`faa: download failed (HTTP ${res.status}). The FAA registry CDN can be flaky — retry shortly.`);
-  const zip = Buffer.from(await res.arrayBuffer());
-  const entries = unzipEntries(zip, ["MASTER.txt", "ACFTREF.txt"]);
+async function buildDb(db: SqliteDb) {
+  const { buffer, lastModified } = await bulkDownload(URL, { headers: HEADERS });
+  const entries = unzipEntries(buffer, ["MASTER.txt", "ACFTREF.txt"]);
   const masterCsv = entries.get("MASTER.txt");
   const refCsv = entries.get("ACFTREF.txt");
   if (!masterCsv || !refCsv) throw new Error("faa: expected MASTER.txt and ACFTREF.txt in the archive");
@@ -57,6 +55,7 @@ async function buildDb(dbPath: string, lastModified: string): Promise<void> {
   {
     const gen = csvRecords(refCsv.toString("utf8"));
     const head = headerIndex(gen.next().value as string[]);
+    requireColumns(Object.keys(head), ["CODE", "MFR", "MODEL"]);
     const cCode = head["CODE"], cMfr = head["MFR"], cModel = head["MODEL"], cSeats = head["NO-SEATS"];
     for (const r of gen) {
       ref.set((r[cCode] ?? "").trim(), {
@@ -65,11 +64,7 @@ async function buildDb(dbPath: string, lastModified: string): Promise<void> {
     }
   }
 
-  const tmp = `${dbPath}.tmp-${process.pid}`;
-  if (existsSync(tmp)) rmSync(tmp, { force: true });
-  const db = await openSqlite(tmp);
-  db.exec("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;");
-  db.exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);");
+  if (!ref.size) throw new Error("faa: empty aircraft reference");
   db.exec(`CREATE TABLE aircraft(
     n_number TEXT, serial TEXT, mfr TEXT, model TEXT, year_mfr TEXT,
     registrant_type TEXT, owner_name TEXT, city TEXT, state TEXT,
@@ -81,11 +76,13 @@ async function buildDb(dbPath: string, lastModified: string): Promise<void> {
 
   const gen = csvRecords(masterCsv.toString("utf8"));
   const h = headerIndex(gen.next().value as string[]);
+  requireColumns(Object.keys(h), ["N-NUMBER", "MFR MDL CODE", "NAME", "STATE"]);
   const get = (r: string[], name: string) => (r[h[name]] ?? "").trim();
 
   db.exec("BEGIN");
   let count = 0;
   for (const r of gen) {
+    if (!get(r, "N-NUMBER") || r.length < h["STATE"] + 1) throw new Error("faa: incomplete CSV row");
     const code = get(r, "MFR MDL CODE");
     const ac = ref.get(code);
     const regType = get(r, "TYPE REGISTRANT");
@@ -108,35 +105,15 @@ async function buildDb(dbPath: string, lastModified: string): Promise<void> {
   db.exec("COMMIT");
   db.exec("CREATE INDEX idx_n ON aircraft(n_number);");
   db.exec("CREATE INDEX idx_owner ON aircraft(owner_name);");
-  db.prepare("INSERT INTO meta(key,value) VALUES('last_modified',?),('row_count',?),('built_at',?)")
-    .run(lastModified, String(count), new Date().toISOString());
-  db.close();
-  renameSync(tmp, dbPath);
+  return { rowCount: count, lastModified };
 }
 
-async function currentLastModified(): Promise<string> {
-  // HEAD is blocked by the CDN; a 1-byte ranged GET returns Last-Modified cheaply.
-  try {
-    const res = await fetch(URL, { headers: { ...HEADERS, Range: "bytes=0-0" } });
-    return res.headers.get("last-modified") ?? "";
-  } catch {
-    return "";
-  }
-}
-
-async function ensureDb(): Promise<SqliteDb> {
-  const dbPath = join(bulkCacheDir("faa"), "aircraft.db");
-  const lastModified = await currentLastModified();
-  if (existsSync(dbPath) && statSync(dbPath).size > 0) {
-    const db = await openSqlite(dbPath);
-    try {
-      const stored = db.prepare("SELECT value FROM meta WHERE key='last_modified'").get()?.value ?? "";
-      if (!lastModified || stored === lastModified) return db;
-    } catch { /* rebuild */ }
-    db.close();
-  }
-  await buildDb(dbPath, lastModified);
-  return openSqlite(dbPath);
+async function ensureDb() {
+  return ensureBulkDb({
+    path: join(bulkCacheDir("faa"), "aircraft.db"),
+    check: () => bulkSourceDate(URL, { headers: { ...HEADERS, Range: "bytes=0-0" } }),
+    build: buildDb,
+  });
 }
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -174,44 +151,44 @@ function toAircraft(r: any): Aircraft {
 // ─── Queries ─────────────────────────────────────────────────────────
 
 /** Look up one aircraft by N-number (with or without the leading "N"). */
-export async function getAircraft(nNumber: string): Promise<Aircraft | null> {
+export async function getAircraft(nNumber: string): Promise<(Aircraft & BulkStatus) | null> {
+  const { data, status } = await findAircraft(nNumber);
+  return data ? { ...data, ...status } : null;
+}
+
+export async function findAircraft(nNumber: string): Promise<{ data: Aircraft | null; status: BulkStatus }> {
   const norm = "N" + nNumber.trim().toUpperCase().replace(/^N/i, "");
-  const db = await ensureDb();
+  const { db, status } = await ensureDb();
   try {
     const row = db.prepare("SELECT * FROM aircraft WHERE n_number = ?").get(norm);
-    return row ? toAircraft(row) : null;
+    return { data: row ? toAircraft(row) : null, status };
   } finally {
     db.close();
   }
 }
 
 /** Aircraft registered to an owner (name substring), optionally by state. */
-export async function searchByOwner(params: { name: string; state?: string; limit?: number }): Promise<{ rows: Aircraft[]; total: number }> {
-  const db = await ensureDb();
+export async function searchByOwner(params: { name: string; state?: string; limit?: number }): Promise<BulkStatus & { rows: Aircraft[]; total: number }> {
+  const { db, status } = await ensureDb();
   try {
-    const where = ["owner_name LIKE ?"];
-    const args: unknown[] = [`%${params.name.toUpperCase()}%`];
+    const where = ["owner_name LIKE ? ESCAPE '!'"];
+    const args: unknown[] = [`%${literalLike(params.name.toUpperCase())}%`];
     if (params.state) { where.push("state = ?"); args.push(params.state.toUpperCase()); }
     const clause = `WHERE ${where.join(" AND ")}`;
     const total = Number(db.prepare(`SELECT COUNT(*) n FROM aircraft ${clause}`).get(...args)?.n ?? 0);
     const limit = Math.min(params.limit ?? 20, 100);
     const rows = db.prepare(`SELECT * FROM aircraft ${clause} ORDER BY owner_name, n_number LIMIT ?`).all(...args, limit).map(toAircraft);
-    return { rows, total };
+    return { ...status, rows, total };
   } finally {
     db.close();
   }
 }
 
 /** Dataset status (row count, source date), building if needed. */
-export async function datasetInfo(): Promise<{ rowCount: number; sourceLastModified: string; builtAt: string }> {
-  const db = await ensureDb();
-  try {
-    const meta: Record<string, string> = {};
-    for (const r of db.prepare("SELECT key,value FROM meta").all()) meta[r.key] = r.value;
-    return { rowCount: Number(meta.row_count ?? 0), sourceLastModified: meta.last_modified ?? "", builtAt: meta.built_at ?? "" };
-  } finally {
-    db.close();
-  }
+export async function datasetInfo(): Promise<BulkStatus> {
+  const { db, status } = await ensureDb();
+  db.close();
+  return status;
 }
 
 /** Delete the local FAA database, forcing a fresh download on next query. */

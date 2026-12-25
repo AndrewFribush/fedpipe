@@ -15,10 +15,10 @@
  * Source: {@link https://data.ntsb.gov/avdata}
  */
 
-import { existsSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import MDBReader from "mdb-reader";
-import { bulkCacheDir, openSqlite, unzipEntries, type SqliteDb } from "../../shared/bulk.js";
+import { bulkCacheDir, bulkDownload, bulkSourceDate, ensureBulkDb, literalLike, unzipEntries, type BulkStatus, type SqliteDb } from "../../shared/bulk.js";
 
 const URL = "https://data.ntsb.gov/avdata/FileDirectory/DownloadFile?fileID=C%3A%5Cavdata%5Cavall.zip";
 const HEADERS = {
@@ -48,11 +48,9 @@ const dbFile = () => join(cacheDir(), "accidents.db");
 
 // ─── Ingest ──────────────────────────────────────────────────────────
 
-async function buildDb(dbPath: string, lastModified: string): Promise<void> {
-  const res = await fetch(URL, { headers: HEADERS });
-  if (!res.ok) throw new Error(`ntsb: download failed (HTTP ${res.status}). The NTSB data site can be flaky — retry shortly.`);
-  const zip = Buffer.from(await res.arrayBuffer());
-  const entries = unzipEntries(zip);
+async function buildDb(db: SqliteDb) {
+  const { buffer, lastModified } = await bulkDownload(URL, { headers: HEADERS });
+  const entries = unzipEntries(buffer, name => name.toLowerCase().endsWith(".mdb"));
   let mdb: Buffer | undefined;
   for (const [name, b] of entries) if (name.toLowerCase().endsWith(".mdb")) { mdb = b; break; }
   if (!mdb) throw new Error("ntsb: no .mdb found in the archive");
@@ -62,11 +60,6 @@ async function buildDb(dbPath: string, lastModified: string): Promise<void> {
   const events = new Map<string, Record<string, any>>();
   for (const e of reader.getTable("events").getData()) events.set(String(e.ev_id), e);
 
-  const tmp = `${dbPath}.tmp-${process.pid}`;
-  if (existsSync(tmp)) rmSync(tmp, { force: true });
-  const db = await openSqlite(tmp);
-  db.exec("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;");
-  db.exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);");
   db.exec(`CREATE TABLE accidents(
     ev_id TEXT, ntsb_no TEXT, date TEXT, year TEXT, type TEXT,
     city TEXT, state TEXT, country TEXT, injury_level TEXT,
@@ -109,40 +102,16 @@ async function buildDb(dbPath: string, lastModified: string): Promise<void> {
   db.exec("COMMIT");
   db.exec("CREATE INDEX idx_n ON accidents(n_number);");
   db.exec("CREATE INDEX idx_make ON accidents(make);");
-  db.prepare("INSERT INTO meta(key,value) VALUES('last_modified',?),('row_count',?),('built_at',?)")
-    .run(lastModified, String(count), new Date().toISOString());
-  db.close();
-  renameSync(tmp, dbPath);
+  return { rowCount: count, lastModified };
 }
 
-async function currentLastModified(): Promise<string> {
-  try {
-    const res = await fetch(URL, { headers: { ...HEADERS, Range: "bytes=0-0" } });
-    return res.headers.get("last-modified") ?? "";
-  } catch { return ""; }
-}
-
-async function ensureDb(): Promise<SqliteDb> {
-  const dbPath = dbFile();
-  const lastModified = await currentLastModified();
-  if (existsSync(dbPath) && statSync(dbPath).size > 0) {
-    const db = await openSqlite(dbPath);
-    try {
-      const stored = db.prepare("SELECT value FROM meta WHERE key='last_modified'").get()?.value ?? "";
-      if (lastModified) {
-        if (stored === lastModified) return db;
-      } else {
-        // The NTSB endpoint often omits Last-Modified — fall back to a TTL so
-        // the local copy still refreshes for this monthly-updated dataset.
-        const builtAt = db.prepare("SELECT value FROM meta WHERE key='built_at'").get()?.value ?? "";
-        const ageDays = builtAt ? (Date.now() - Date.parse(builtAt)) / 86_400_000 : Infinity;
-        if (ageDays < STALE_DAYS) return db;
-      }
-    } catch { /* rebuild */ }
-    db.close();
-  }
-  await buildDb(dbPath, lastModified);
-  return openSqlite(dbPath);
+async function ensureDb() {
+  return ensureBulkDb({
+    path: dbFile(),
+    check: () => bulkSourceDate(URL, { headers: { ...HEADERS, Range: "bytes=0-0" } }),
+    build: buildDb,
+    maxAgeMs: STALE_DAYS * 86_400_000,
+  });
 }
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -186,11 +155,16 @@ function toAccident(r: any): Accident {
 // ─── Queries ─────────────────────────────────────────────────────────
 
 /** All NTSB accidents/incidents for one aircraft by N-number. */
-export async function accidentsByNNumber(nNumber: string): Promise<Accident[]> {
+export async function accidentsByNNumber(nNumber: string): Promise<Accident[] & { status: BulkStatus }> {
+  const { data, status } = await findAccidentsByNNumber(nNumber);
+  return Object.defineProperty(data, "status", { value: status }) as Accident[] & { status: BulkStatus };
+}
+
+export async function findAccidentsByNNumber(nNumber: string): Promise<{ data: Accident[]; status: BulkStatus }> {
   const norm = normReg(nNumber);
-  const db = await ensureDb();
+  const { db, status } = await ensureDb();
   try {
-    return db.prepare("SELECT * FROM accidents WHERE n_number = ? ORDER BY date DESC").all(norm).map(toAccident);
+    return { data: db.prepare("SELECT * FROM accidents WHERE n_number = ? ORDER BY date DESC").all(norm).map(toAccident), status };
   } finally {
     db.close();
   }
@@ -204,37 +178,32 @@ export async function searchAccidents(params: {
   year?: number;
   fatalOnly?: boolean;
   limit?: number;
-}): Promise<{ rows: Accident[]; total: number }> {
-  const db = await ensureDb();
+}): Promise<BulkStatus & { rows: Accident[]; total: number }> {
+  const { db, status } = await ensureDb();
   try {
     const where: string[] = [];
     const args: unknown[] = [];
-    if (params.make) { where.push("make LIKE ?"); args.push(`%${params.make.toUpperCase()}%`); }
-    if (params.model) { where.push("model LIKE ?"); args.push(`%${params.model.toUpperCase()}%`); }
+    if (params.make) { where.push("make LIKE ? ESCAPE '!'"); args.push(`%${literalLike(params.make.toUpperCase())}%`); }
+    if (params.model) { where.push("model LIKE ? ESCAPE '!'"); args.push(`%${literalLike(params.model.toUpperCase())}%`); }
     if (params.state) { where.push("state = ?"); args.push(params.state.toUpperCase()); }
     if (params.year) { where.push("year = ?"); args.push(String(params.year)); }
     if (params.fatalOnly) where.push("injury_level = 'fatal'");
-    if (!where.length) return { rows: [], total: 0 };
+    if (!where.length) return { ...status, rows: [], total: 0 };
     const clause = `WHERE ${where.join(" AND ")}`;
     const total = Number(db.prepare(`SELECT COUNT(*) n FROM accidents ${clause}`).get(...args)?.n ?? 0);
     const limit = Math.min(params.limit ?? 20, 100);
     const rows = db.prepare(`SELECT * FROM accidents ${clause} ORDER BY date DESC LIMIT ?`).all(...args, limit).map(toAccident);
-    return { rows, total };
+    return { ...status, rows, total };
   } finally {
     db.close();
   }
 }
 
 /** Dataset status. */
-export async function datasetInfo(): Promise<{ rowCount: number; sourceLastModified: string; builtAt: string }> {
-  const db = await ensureDb();
-  try {
-    const meta: Record<string, string> = {};
-    for (const r of db.prepare("SELECT key,value FROM meta").all()) meta[r.key] = r.value;
-    return { rowCount: Number(meta.row_count ?? 0), sourceLastModified: meta.last_modified ?? "", builtAt: meta.built_at ?? "" };
-  } finally {
-    db.close();
-  }
+export async function datasetInfo(): Promise<BulkStatus> {
+  const { db, status } = await ensureDb();
+  db.close();
+  return status;
 }
 
 /** Delete the local NTSB database, forcing a fresh download next query. */

@@ -1,160 +1,63 @@
-/**
- * WASM-sandboxed JavaScript executor for code mode.
- *
- * Runs LLM-generated processing scripts against raw tool output in a QuickJS
- * WASM sandbox. The sandbox has NO filesystem or network access — only DATA
- * (the tool's response as a string) and console.log() for output.
- *
- * Usage:
- *   import { executeInSandbox } from "./sandbox.js";
- *   const result = await executeInSandbox(rawJsonString, userScript);
- *   // result.stdout contains only what the script console.log()'d
- *
- * The QuickJS WASM module is loaded once and reused across calls.
- * Each execution gets a fresh context (no state leakage between calls).
- */
-
-import { getQuickJS, shouldInterruptAfterDeadline } from "quickjs-emscripten";
-import type { QuickJSWASMModule } from "quickjs-emscripten";
-
-// ─── Singleton ───────────────────────────────────────────────────────
-
-let _quickJS: QuickJSWASMModule | null = null;
-
-/** Load QuickJS once, reuse across all executions. */
-async function getRuntime(): Promise<QuickJSWASMModule> {
-  if (!_quickJS) _quickJS = await getQuickJS();
-  return _quickJS;
-}
-
-// ─── Types ───────────────────────────────────────────────────────────
+/** Run tool output processing in QuickJS WASM inside a time-bounded worker. */
+import { Worker } from "node:worker_threads";
 
 export interface SandboxResult {
-  /** Script's console.log() output. */
   stdout: string;
-  /** Size of the input data in bytes. */
   beforeBytes: number;
-  /** Size of the script output in bytes. */
   afterBytes: number;
-  /** Context reduction percentage (0-100). */
   reductionPct: number;
-  /** Script error message, if execution failed. */
   error?: string;
 }
 
-// ─── Configuration ───────────────────────────────────────────────────
-
-/** Max script execution time in milliseconds. */
-const TIMEOUT_MS = 10_000;
-
-/** Max DATA size we'll inject into the sandbox (10MB). */
 const MAX_DATA_BYTES = 10 * 1024 * 1024;
+const MAX_SCRIPT_BYTES = 64 * 1024;
+const TIMEOUT_MS = 3000;
+const MAX_WORKERS = 2;
+let activeWorkers = 0;
 
-// ─── Executor ────────────────────────────────────────────────────────
-
-/**
- * Execute a JavaScript script in a WASM sandbox with DATA injected.
- *
- * The script can:
- *   - Read `DATA` (string — the raw tool response)
- *   - Use `JSON.parse(DATA)` to parse it
- *   - Use `console.log(...)` to produce output
- *   - Use standard JS: loops, map/filter/reduce, string ops, Math, etc.
- *
- * The script CANNOT:
- *   - Access the filesystem
- *   - Make network requests
- *   - Import modules
- *   - Access Node.js APIs
- *   - Leak state between calls
- *
- * @param data - Raw tool response string (injected as `DATA` global)
- * @param script - JavaScript code to execute
- * @returns SandboxResult with stdout and size metrics
- */
 export async function executeInSandbox(data: string, script: string): Promise<SandboxResult> {
-  const beforeBytes = Buffer.byteLength(data, "utf-8");
+  const beforeBytes = Buffer.byteLength(data);
+  const failure = (error: string): SandboxResult => ({ stdout: "", beforeBytes, afterBytes: 0, reductionPct: 0, error });
+  if (beforeBytes > MAX_DATA_BYTES) return failure("DATA too large: maximum is 10 MiB.");
+  if (Buffer.byteLength(script) > MAX_SCRIPT_BYTES) return failure("Script too large: maximum is 64 KiB.");
 
-  // Guard against huge payloads
-  if (beforeBytes > MAX_DATA_BYTES) {
-    return {
-      stdout: "",
-      beforeBytes,
-      afterBytes: 0,
-      reductionPct: 0,
-      error: `DATA too large: ${(beforeBytes / 1024 / 1024).toFixed(1)}MB exceeds ${MAX_DATA_BYTES / 1024 / 1024}MB limit.`,
-    };
-  }
+  if (activeWorkers >= MAX_WORKERS) return failure("Sandbox is busy. Retry when an execution finishes.");
 
-  const qjs = await getRuntime();
-  const runtime = qjs.newRuntime();
-
-  // Set interrupt handler for timeout
-  const deadline = Date.now() + TIMEOUT_MS;
-  runtime.setInterruptHandler(shouldInterruptAfterDeadline(deadline));
-
-  // Memory limit: 64MB (generous for JSON processing)
-  runtime.setMemoryLimit(64 * 1024 * 1024);
-
-  const vm = runtime.newContext();
-
+  const workerPath = import.meta.url.endsWith(".ts") ? "../../dist/shared/sandbox-worker.js" : "./sandbox-worker.js";
+  activeWorkers++;
   try {
-    // ─── Inject DATA global ────────────────────────────────────────
-    const dataHandle = vm.newString(data);
-    vm.setProp(vm.global, "DATA", dataHandle);
-    dataHandle.dispose();
-
-    // ─── Capture console.log → stdout ──────────────────────────────
-    let stdout = "";
-    const logFn = vm.newFunction("log", (...args) => {
-      const parts = args.map(a => {
-        // Handle different QuickJS types
-        const type = vm.typeof(a);
-        if (type === "string") return vm.getString(a);
-        // For numbers, booleans, objects — dump and stringify
-        const dumped = vm.dump(a);
-        return typeof dumped === "object" ? JSON.stringify(dumped) : String(dumped);
+    return await new Promise<SandboxResult>(resolve => {
+      const worker = new Worker(new URL(workerPath, import.meta.url), {
+        workerData: { data, script, timeout: TIMEOUT_MS },
+        env: {},
+        execArgv: [],
+        resourceLimits: { maxOldGenerationSizeMb: 64 },
       });
-      stdout += parts.join(" ") + "\n";
+      const timer = setTimeout(() => {
+        void worker.terminate().then(() => resolve(failure("Script exceeded the execution time limit.")));
+      }, TIMEOUT_MS);
+      worker.once("message", (result: { stdout?: string; error?: string }) => {
+        clearTimeout(timer);
+        if (result.error) {
+          resolve(failure(result.error));
+          return;
+        }
+        const stdout = result.stdout ?? "";
+        const afterBytes = Buffer.byteLength(stdout);
+        resolve({ stdout, beforeBytes, afterBytes, reductionPct: beforeBytes ? Math.max(0, (1 - afterBytes / beforeBytes) * 100) : 0 });
+      });
+      worker.once("error", () => {
+        clearTimeout(timer);
+        resolve(failure("Sandbox worker failed or exceeded its memory limit."));
+      });
+      worker.once("exit", code => {
+        if (code === 0) {
+          clearTimeout(timer);
+          resolve(failure("Sandbox worker exited without a result."));
+        }
+      });
     });
-
-    const consoleObj = vm.newObject();
-    vm.setProp(consoleObj, "log", logFn);
-    vm.setProp(vm.global, "console", consoleObj);
-    logFn.dispose();
-    consoleObj.dispose();
-
-    // ─── Execute script ────────────────────────────────────────────
-    const result = vm.evalCode(script);
-
-    if (result.error) {
-      const errDump = vm.dump(result.error);
-      result.error.dispose();
-      const errMsg = typeof errDump === "object" ? JSON.stringify(errDump) : String(errDump);
-      return {
-        stdout: "",
-        beforeBytes,
-        afterBytes: 0,
-        reductionPct: 0,
-        error: errMsg,
-      };
-    }
-
-    result.value.dispose();
-
-    // ─── Compute metrics ───────────────────────────────────────────
-    const trimmed = stdout.trimEnd();
-    const afterBytes = Buffer.byteLength(trimmed, "utf-8");
-    const reductionPct = beforeBytes > 0 ? (1 - afterBytes / beforeBytes) * 100 : 0;
-
-    return {
-      stdout: trimmed,
-      beforeBytes,
-      afterBytes,
-      reductionPct: Math.max(0, reductionPct),
-    };
   } finally {
-    vm.dispose();
-    runtime.dispose();
+    activeWorkers--;
   }
 }
