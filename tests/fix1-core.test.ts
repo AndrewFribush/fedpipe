@@ -235,7 +235,7 @@ it("09 code_mode caps actual tool stdout and includes the status and truncation 
       return original.call(this, tool);
     };
     FastMCP.prototype.start = async () => {};
-    globalThis.fetch = async () => Response.json({ title: "Fixture", abstract: "a".repeat(52500) });
+    globalThis.fetch = async () => Response.json({ document_number: "2024-00001", title: "Fixture", abstract: "a".repeat(52500) });
     await import("./dist/server.js");
     const result = await execute({ tool: "fr_document_detail", tool_args: { document_number: "2024-00001" },
       code: "console.log(JSON.parse(DATA).record.abstract)" }, { reportProgress: async () => {} });
