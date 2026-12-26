@@ -1,7 +1,9 @@
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
 import { accidentsByNNumber } from "../src/apis/ntsb/sdk.js";
 import { tools } from "../src/apis/ntsb/tools.js";
+
+const sqliteAvailable = Number(process.versions.node.split(".")[0]) >= 22;
 
 vi.mock("mdb-reader", () => ({
   default: class {
@@ -28,7 +30,8 @@ vi.mock("../src/shared/bulk.js", async importOriginal => {
     bulkDownload: async () => ({ buffer: Buffer.alloc(0), lastModified: "" }),
     unzipEntries: () => [["fixture.mdb", Buffer.alloc(0)]],
     ensureBulkDb: async ({ build }: { build: (db: DatabaseSync) => Promise<{ rowCount: number }> }) => {
-      const db = new DatabaseSync(":memory:");
+      const sqlite = await import("node:sqlite");
+      const db = new sqlite.DatabaseSync(":memory:");
       const { rowCount } = await build(db);
       return { db, status: { rowCount } };
     },
@@ -40,7 +43,7 @@ async function search(args: Record<string, unknown>) {
   return JSON.parse(await tool.execute(tool.parameters.strict().parse(args), {} as never) as string);
 }
 
-it("30 groups a multi-aircraft accident before applying the event page limit", async () => {
+it.skipIf(!sqliteAvailable)("30 groups a multi-aircraft accident before applying the event page limit", async () => {
   const query = { state: "TX", year: 2024, fatal_only: true, limit: 1 };
   const all = await search(query);
   expect(all.data.total).toBe(1);
@@ -53,7 +56,7 @@ it("30 groups a multi-aircraft accident before applying the event page limit", a
   expect(empty).toMatchObject({ dataType: "empty", meta: { total: 2, offset: 2, returnedCount: 0 } });
 });
 
-it("31 preserves unknown total aboard and known numeric values through ingest", async () => {
+it.skipIf(!sqliteAvailable)("31 preserves unknown total aboard and known numeric values through ingest", async () => {
   const rows = await accidentsByNNumber("303AB");
   expect(rows.map(row => [row.totalAboard, row.fatalities])).toEqual([[null, 2], [6, 0]]);
 });

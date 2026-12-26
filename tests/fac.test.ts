@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { csvStream } from "../src/apis/fac/csv.js";
 import { getAudit, getAuditPdfLink, searchAudits } from "../src/apis/fac/sdk.js";
 
+const sqliteAvailable = Number(process.versions.node.split(".")[0]) >= 22;
+
 const reportId = "2016-06-CENSUS-0000136792";
 const header = "report_id,auditee_name,auditee_ein,auditee_state,audit_type,entity_type,audit_year,auditor_firm_name";
 const additional = "report_id,additional_ein\n" + reportId + ",123456780\n";
@@ -91,7 +93,7 @@ describe("FAC query pipeline", () => {
     expect(fetch).toHaveBeenCalledOnce();
   });
 
-  it("shares one cold search and applies literal name, state, kind and audit year filters", async () => {
+  it.skipIf(!sqliteAvailable)("shares one cold search and applies literal name, state, kind and audit year filters", async () => {
     const requested = mockFiles({
       general: `${header}\n${reportId},"OFFICE %_""A""\nNORTH",000000001,WA,single-audit,non-profit,2016,REDACTED\n2024-01-GSAFAC-00000001,OFFICE ZZA SOUTH,000000002,WA,program-specific,local,2024,REDACTED\n`,
     });
@@ -104,7 +106,7 @@ describe("FAC query pipeline", () => {
     expect(requested).toEqual(["general"]);
   });
 
-  it("finds the same report by primary or additional EIN without loosening exact matching", async () => {
+  it.skipIf(!sqliteAvailable)("finds the same report by primary or additional EIN without loosening exact matching", async () => {
     const requested = mockFiles({
       general: `${header}\n${reportId},REDACTED,000000001,WA,single-audit,local,2016,REDACTED\n`,
       additional_eins: additional + additional.split("\n")[1] + "\n",
@@ -155,7 +157,7 @@ describe("FAC query pipeline", () => {
     await expect(getAudit("2016-06-CENSUS-9999999999")).rejects.toThrow(/different report ID/);
   });
 
-  it("retries failed or schema-drifted ingest without publishing partial data", async () => {
+  it.skipIf(!sqliteAvailable)("retries failed or schema-drifted ingest without publishing partial data", async () => {
     const files = { general: `${header}\n${reportId},REDACTED,000000001,WA,single-audit,local,2016,REDACTED\nunfinished` };
     const requested = mockFiles(files);
     await expect(searchAudits({ year: 2016 })).rejects.toThrow(/general.*row/i);

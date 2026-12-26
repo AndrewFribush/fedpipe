@@ -5,6 +5,8 @@ import { join } from "node:path";
 import * as sdk from "../src/apis/exempt-orgs/sdk.js";
 import { tools } from "../src/apis/exempt-orgs/tools.js";
 
+const sqliteAvailable = Number(process.versions.node.split(".")[0]) >= 22;
+
 let cacheDir: string;
 beforeEach(() => {
   cacheDir = mkdtempSync(join(tmpdir(), "fedpipe-fix3-eo-"));
@@ -28,7 +30,7 @@ async function call(tool: string, args: object) {
   return JSON.parse(await entry.execute(entry.parameters.parse(args), {}));
 }
 
-it("EO-01 retains the verified database and flags an HTML region refresh as stale", async () => {
+it.skipIf(!sqliteAvailable)("EO-01 retains the verified database and flags an HTML region refresh as stale", async () => {
   let refreshing = false;
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     const headers = { "Last-Modified": refreshing ? date2 : date1 };
@@ -44,7 +46,7 @@ it("EO-01 retains the verified database and flags an HTML region refresh as stal
   expect(result.meta).toMatchObject({ stale: true, failedSource: "eo2.csv", sourceLastModified: before.sourceLastModified, builtAt: before.builtAt });
 });
 
-it("EO-02 exposes the fiscal period wherever registry amounts are reported", async () => {
+it.skipIf(!sqliteAvailable)("EO-02 exposes the fiscal period wherever registry amounts are reported", async () => {
   vi.stubGlobal("fetch", async () => new Response(csv));
   const detail = await call("eo_organization", { ein: "000000001" });
   expect.soft(detail.record).toMatchObject({ taxPeriod: "2023-06", revenue: "$42,000" });
@@ -52,7 +54,7 @@ it("EO-02 exposes the fiscal period wherever registry amounts are reported", asy
   expect(list.data.items[0]).toMatchObject({ taxPeriod: "2023-06", revenue: "$42,000" });
 });
 
-it("EO-03 treats percent and underscore literally in name and NTEE queries", async () => {
+it.skipIf(!sqliteAvailable)("EO-03 treats percent and underscore literally in name and NTEE queries", async () => {
   vi.stubGlobal("fetch", async () => new Response(csv));
   for (const args of [{ name: "100%" }, { ntee: "A_" }]) {
     const result = await call("eo_search", args);
