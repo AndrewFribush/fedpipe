@@ -477,7 +477,7 @@ unclaimed). BEA, USPTO, BLS, CourtListener all live-audited for the first time.
 benefit plan filings. Unlike every other module (live API + cache), there's no
 query API, so it downloads DOL's ~29MB annual ZIP once, extracts it with built-in
 `zlib` (no zip dep), and indexes it into a local SQLite DB via built-in
-`node:sqlite` (no native dep; needs Node ≥22.5, degrades with a clear message).
+`node:sqlite` (no native dep; needs Node ≥22.13, degrades with a clear message).
 Verified live: cold ingest indexed 225,591 filings (2024) in ~30s; Boeing resolves
 to 32 plans incl. the 401(k) (143,146 active participants) and, by EIN 91-0425694,
 22 plans / 808,110 total active participants. Excluded from the nightly smoke

@@ -1,3 +1,4 @@
+import { isBuiltin } from "node:module";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -5,7 +6,7 @@ import { join } from "node:path";
 import * as sdk from "../src/apis/exempt-orgs/sdk.js";
 import { tools } from "../src/apis/exempt-orgs/tools.js";
 
-const sqliteAvailable = Number(process.versions.node.split(".")[0]) >= 22;
+const sqliteAvailable = isBuiltin("node:sqlite");
 
 let cacheDir: string;
 beforeEach(() => {

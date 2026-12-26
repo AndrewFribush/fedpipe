@@ -1,3 +1,4 @@
+import { isBuiltin } from "node:module";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,14 +27,14 @@ afterEach(() => {
 
 const ownerFleet = tools.find(tool => tool.name === "faa_owner_fleet")!;
 
-it.skipIf(Number(process.versions.node.split(".")[0]) < 22)("29 matches underscores, percent signs and the escape character literally", async () => {
+it.skipIf(!isBuiltin("node:sqlite"))("29 matches underscores, percent signs and the escape character literally", async () => {
   for (const [query, expected] of [["1_2", "N111"], ["1%2", "N113"], ["1!2", "N114"]]) {
     const result = await searchByOwner({ name: query, state: "tx" });
     expect(result.rows.map(row => row.nNumber)).toEqual([expected]);
   }
 });
 
-it.skipIf(Number(process.versions.node.split(".")[0]) < 22)("30 rejects zero before taking an empty page of a known match", async () => {
+it.skipIf(!isBuiltin("node:sqlite"))("30 rejects zero before taking an empty page of a known match", async () => {
   const args = { name: "1X2", state: "TX" };
   expect((await searchByOwner({ ...args, limit: 1 })).total).toBe(1);
   await expect(searchByOwner({ ...args, limit: 0 })).rejects.toThrow(/limit.*positive/i);

@@ -29,7 +29,7 @@ Credits in the README). Everything below is on top of upstream v2026.6.10.
   archive once on first use, extracts it (built-in `zlib`, no zip dep — a
   central-directory reader handles single- and multi-entry ZIPs) and indexes it
   into a local SQLite database (built-in `node:sqlite`, no native dep; requires
-  Node ≥ 22.5, degrades with a clear message), then serves fast local queries.
+  Node ≥ 22.13, degrades with a clear message), then serves fast local queries.
   - `form5500` — a company's 401(k)/pension/welfare plans by sponsor EIN or name
     (~226K filings/year from a ~29MB DOL download).
   - `faa` — every U.S.-registered aircraft (~316K) by tail number or owner/company,

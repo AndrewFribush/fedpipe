@@ -1,3 +1,4 @@
+import { isBuiltin } from "node:module";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { makeZip } from "./helpers/bulk-zip.js";
@@ -27,7 +28,7 @@ afterEach(() => {
 const csv = "EIN,NAME,STATE\n042103580,001,MA\n";
 const dates = ["Mon, 21 Dec 2026 00:00:00 GMT", "Tue, 22 Dec 2026 00:00:00 GMT"];
 
-it.skipIf(Number(process.versions.node.split(".")[0]) < 22)("shares a first build, accepts a leading-zero EIN and reuses the freshness check", async () => {
+it.skipIf(!isBuiltin("node:sqlite"))("shares a first build, accepts a leading-zero EIN and reuses the freshness check", async () => {
   const fetch = vi.fn(async (_url, init) => {
     await new Promise(resolve => setTimeout(resolve, 5));
     return init?.method === "HEAD"
@@ -43,7 +44,7 @@ it.skipIf(Number(process.versions.node.split(".")[0]) < 22)("shares a first buil
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "HEAD").length).toBeLessThanOrEqual(1);
 });
 
-it.skipIf(Number(process.versions.node.split(".")[0]) < 22)("serves the existing dataset with its date after invalid or incomplete refreshes", async () => {
+it.skipIf(!isBuiltin("node:sqlite"))("serves the existing dataset with its date after invalid or incomplete refreshes", async () => {
   let mode = 0;
   const fetch = vi.fn(async (_url, init) => {
     if (init?.method === "HEAD") return new Response(null, { headers: { "Last-Modified": dates[mode ? 1 : 0] } });
@@ -70,7 +71,7 @@ it("rejects an OFAC error page instead of reporting zero matches", async () => {
 });
 
 
-const sqliteAvailable = Number(process.versions.node.split(".")[0]) >= 22;
+const sqliteAvailable = isBuiltin("node:sqlite");
 
 it.skipIf(!sqliteAvailable)("serializes one first build across independent Node processes", async () => {
   const log = join(root, "requests");

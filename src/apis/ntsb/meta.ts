@@ -9,7 +9,7 @@ export default {
   displayName: "NTSB Aviation Accidents",
   category: "Transportation",
   description:
-    "NTSB civil aviation accident and incident database — the authoritative federal record of aircraft accidents (2008-present in the standard extract): date, location, aircraft make/model, N-number, injury severity, fatalities, and damage. BULK-INGEST: the first query downloads the NTSB's ~96MB dataset (a Microsoft Access DB) and indexes it into a local SQLite database (~1-2 min once), then serves fast local queries. Requires Node >= 22.5. No API key.",
+    "NTSB civil aviation accident and incident database — the authoritative federal record of aircraft accidents (2008-present in the standard extract): date, location, aircraft make/model, N-number, injury severity, fatalities, and damage. BULK-INGEST: the first query downloads the NTSB's ~96MB dataset (a Microsoft Access DB) and indexes it into a local SQLite database (~1-2 min once), then serves fast local queries. Requires Node >= 22.13. No API key.",
   workflow:
     "ntsb_aircraft_history with an N-number for one aircraft's accident record -> ntsb_search by make/model/state/year/severity for patterns. Join to the `faa` module: an aircraft's current registration + its accident history by the same N-number.",
   tips:

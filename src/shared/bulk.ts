@@ -5,7 +5,7 @@
  * The pattern: download the archive once, extract it with the built-in zlib
  * (no zip dependency), parse the delimited text, and index it into a local
  * SQLite database via the built-in `node:sqlite` (no native dependency).
- * Subsequent queries hit the local DB. Requires Node >= 22.5 for node:sqlite.
+ * Subsequent queries hit the local DB. Requires Node >= 22.13 for node:sqlite.
  */
 
 import * as zlib from "node:zlib";
@@ -19,7 +19,7 @@ export function bulkCacheDir(subdir: string): string {
   return cacheDirectory(subdir);
 }
 
-// ─── node:sqlite (Node >= 22.5), loaded lazily ───────────────────────
+// ─── node:sqlite (Node >= 22.13), loaded lazily ───────────────────────
 
 export type SqliteDb = {
   exec(sql: string): void;
@@ -27,14 +27,14 @@ export type SqliteDb = {
   close(): void;
 };
 
-/** Open (or create) a SQLite database. Throws a clear message on Node < 22.5. */
+/** Open (or create) a SQLite database. Throws a clear message on Node < 22.13. */
 export async function openSqlite(path: string, readOnly = false): Promise<SqliteDb> {
   let mod: { DatabaseSync: new (p: string, options: { readOnly: boolean }) => SqliteDb };
   try {
     mod = (await import("node:sqlite")) as unknown as { DatabaseSync: new (p: string, options: { readOnly: boolean }) => SqliteDb };
   } catch {
     throw new Error(
-      "This bulk-ingest module needs Node's built-in SQLite (node:sqlite), available in Node >= 22.5. " +
+      "This bulk-ingest module needs Node's built-in SQLite (node:sqlite), available in Node >= 22.13. " +
       `You are on ${process.version}. Upgrade Node to use it.`,
     );
   }

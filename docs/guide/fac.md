@@ -1,6 +1,6 @@
 # Federal Audit Clearinghouse
 
-FAC publishes CSV tables and individual summary workbooks for audits of entities that receive federal awards. Audit search requires Node.js 22.5 or later for SQLite.
+FAC publishes CSV tables and individual summary workbooks for audits of entities that receive federal awards. Audit search requires Node.js 22.13 or later for SQLite.
 
 | MCP tool | SDK function | What it returns |
 | --- | --- | --- |

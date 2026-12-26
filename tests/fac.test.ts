@@ -1,3 +1,4 @@
+import { isBuiltin } from "node:module";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { csvStream } from "../src/apis/fac/csv.js";
 import { getAudit, getAuditPdfLink, searchAudits } from "../src/apis/fac/sdk.js";
 
-const sqliteAvailable = Number(process.versions.node.split(".")[0]) >= 22;
+const sqliteAvailable = isBuiltin("node:sqlite");
 
 const reportId = "2016-06-CENSUS-0000136792";
 const header = "report_id,auditee_name,auditee_ein,auditee_state,audit_type,entity_type,audit_year,auditor_firm_name";

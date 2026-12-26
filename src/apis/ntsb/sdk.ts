@@ -7,7 +7,7 @@
  * Enterprise API is slated for 2027). This downloads the ~96MB ZIP once,
  * reads the .mdb with the pure-JS `mdb-reader` (no native build), joins the
  * events and aircraft tables, and indexes them into a local SQLite DB.
- * Requires Node >= 22.5. No API key.
+ * Requires Node >= 22.13. No API key.
  *
  * The `avall` file covers 2008-present; the NTSB's Pre2008/PRE1982 archives
  * (same format) extend it and could be added later.

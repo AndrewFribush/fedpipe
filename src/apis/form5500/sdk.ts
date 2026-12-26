@@ -9,7 +9,7 @@
  * `node:sqlite` (no native dependency). Subsequent queries hit the local DB.
  *
  * Source: {@link https://www.dol.gov/agencies/ebsa/researchers/data/form-5500-datasets}
- * Requires Node >= 22.5 (for `node:sqlite`). No API key.
+ * Requires Node >= 22.13 (for `node:sqlite`). No API key.
  */
 
 import { readdirSync, rmSync } from "node:fs";

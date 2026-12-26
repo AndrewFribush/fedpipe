@@ -9,7 +9,7 @@ export default {
   displayName: "IRS Exempt Organizations (BMF)",
   category: "Financial",
   description:
-    "IRS Exempt Organizations Business Master File — the registry of every U.S. tax-exempt organization (~1.8M) with EIN, name, address, subsection (501(c)(3)/(4)/(6)/…), NTEE mission code, IRS ruling year, and basic assets/income/revenue. This is the REGISTRY (all recognized orgs, filers or not), complementing the `nonprofits` module's detailed Form 990 financials. BULK-INGEST: the first query downloads the IRS's monthly CSV extracts and indexes them locally (~30s once), then serves fast queries. Requires Node >= 22.5. No API key.",
+    "IRS Exempt Organizations Business Master File — the registry of every U.S. tax-exempt organization (~1.8M) with EIN, name, address, subsection (501(c)(3)/(4)/(6)/…), NTEE mission code, IRS ruling year, and basic assets/income/revenue. This is the REGISTRY (all recognized orgs, filers or not), complementing the `nonprofits` module's detailed Form 990 financials. BULK-INGEST: the first query downloads the IRS's monthly CSV extracts and indexes them locally (~30s once), then serves fast queries. Requires Node >= 22.13. No API key.",
   workflow:
     "eo_search by name (optionally state/subsection/NTEE) -> eo_organization by EIN for the registry record -> nonprofit_financials(ein) for the detailed 990 filing if the org files one.",
   tips:

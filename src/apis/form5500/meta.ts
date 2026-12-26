@@ -9,7 +9,7 @@ export default {
   displayName: "DOL Form 5500 Benefit Plans",
   category: "Financial",
   description:
-    "DOL Form 5500 filings — the annual disclosure every private-sector employee benefit plan (401(k)s, pensions, and health/welfare plans) must file. Covers plan sponsor (by EIN), plan name, participant counts, plan type, and location for ~230K larger plans per year (~$10T+ in assets). NOTE: this is a BULK-INGEST module — the first query downloads DOL's ~29MB annual dataset and indexes it into a local SQLite database (takes ~30-60s once), then serves fast local queries. Requires Node >= 22.5. No API key.",
+    "DOL Form 5500 filings — the annual disclosure every private-sector employee benefit plan (401(k)s, pensions, and health/welfare plans) must file. Covers plan sponsor (by EIN), plan name, participant counts, plan type, and location for ~230K larger plans per year (~$10T+ in assets). NOTE: this is a BULK-INGEST module — the first query downloads DOL's ~29MB annual dataset and indexes it into a local SQLite database (takes ~30-60s once), then serves fast local queries. Requires Node >= 22.13. No API key.",
   workflow:
     "form5500_search by sponsor/plan name or state to find plans and their sponsor EINs -> form5500_sponsor with an EIN for all plans that sponsor filed. Join to resolve_entity: a company's EIN links its retirement/health plans here to its SEC/FEC/lobbying footprint.",
   tips:

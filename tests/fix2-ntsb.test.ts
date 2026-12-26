@@ -1,9 +1,10 @@
+import { isBuiltin } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
 import { accidentsByNNumber } from "../src/apis/ntsb/sdk.js";
 import { tools } from "../src/apis/ntsb/tools.js";
 
-const sqliteAvailable = Number(process.versions.node.split(".")[0]) >= 22;
+const sqliteAvailable = isBuiltin("node:sqlite");
 
 vi.mock("mdb-reader", () => ({
   default: class {

@@ -5,7 +5,7 @@
  * Bulk-ingest module (see shared/bulk.ts): the IRS publishes the EO BMF as
  * plain CSV files (one per region), refreshed monthly, with no query API. This
  * downloads the files once, indexes them into a local SQLite DB, and serves
- * fast local queries. Requires Node >= 22.5. No API key.
+ * fast local queries. Requires Node >= 22.13. No API key.
  *
  * This is the *registry* — all ~1.8M recognized exempt orgs, whether or not
  * they file a Form 990 — complementing the `nonprofits` module (ProPublica's

@@ -1,3 +1,4 @@
+import { isBuiltin } from "node:module";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +7,7 @@ import { tools } from "../src/apis/form5500/tools.js";
 import { makeZip } from "./helpers/bulk-zip.js";
 
 let root: string;
-const sqliteAvailable = Number(process.versions.node.split(".")[0]) >= 22;
+const sqliteAvailable = isBuiltin("node:sqlite");
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "fedpipe-fix4-form5500-"));
   vi.stubEnv("XDG_CACHE_HOME", root);

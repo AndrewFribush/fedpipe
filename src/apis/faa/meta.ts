@@ -9,7 +9,7 @@ export default {
   displayName: "FAA Aircraft Registry",
   category: "Transportation",
   description:
-    "FAA Releasable Aircraft Database — every U.S.-registered civil aircraft (~316K) with its N-number (tail number), owner name and location, make/model/year, registrant type (individual/corp/LLC/government), and Mode S transponder code. NOTE: this is a BULK-INGEST module — the first query downloads the FAA's ~80MB dataset and indexes it into a local SQLite database (~1-2 min once), then serves fast local queries. Requires Node >= 22.5. No API key.",
+    "FAA Releasable Aircraft Database — every U.S.-registered civil aircraft (~316K) with its N-number (tail number), owner name and location, make/model/year, registrant type (individual/corp/LLC/government), and Mode S transponder code. NOTE: this is a BULK-INGEST module — the first query downloads the FAA's ~80MB dataset and indexes it into a local SQLite database (~1-2 min once), then serves fast local queries. Requires Node >= 22.13. No API key.",
   workflow:
     "faa_aircraft with an N-number for one aircraft's owner and make/model -> faa_owner_fleet with an owner/company name for its whole fleet. Join to resolve_entity: a company's aircraft appear here under its legal name.",
   tips:

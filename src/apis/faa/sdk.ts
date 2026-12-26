@@ -5,7 +5,7 @@
  * Bulk-ingest module (see shared/bulk.ts): downloads the ~80MB ZIP once,
  * extracts MASTER.txt (registrations) and ACFTREF.txt (make/model reference)
  * with the built-in zlib, joins them, and indexes into a local SQLite DB.
- * Subsequent queries are local. Requires Node >= 22.5. No API key.
+ * Subsequent queries are local. Requires Node >= 22.13. No API key.
  *
  * The FAA download sits behind a CDN that blocks HEAD requests and clients
  * with no browser-like headers — so this uses a GET with a browser User-Agent
