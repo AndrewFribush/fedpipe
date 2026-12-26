@@ -88,14 +88,14 @@ export const tools: Tool<any, any>[] = [
   {
     name: "lobbying_contributions",
     description:
-      "Search LD-203 contribution disclosures, including FECA campaign contributions, presidential libraries, inaugural committees, and other reportable payments. Returns filing items with original or amendment provenance.",
+      "Search LD-203 contribution disclosures, including FECA campaign contributions, presidential libraries, inaugural committees, and other reportable payments. Returns filing items with original or amendment provenance. Apply a filter to see pages after the first.",
     annotations: { title: "Lobbying: LD-203 Contribution Disclosures", readOnlyHint: true },
     parameters: z.object({
       filing_year: z.number().int().optional().describe("Year: 2020-2026"),
       registrant_name: z.string().optional().describe("Lobbying firm name"),
       lobbyist_name: z.string().optional().describe("Individual lobbyist name"),
       page_size: z.number().int().positive().max(25).default(20).describe("Filings per page (default 20)"),
-      page: z.number().int().positive().default(1).describe("Filing page (default 1)"),
+      page: z.number().int().positive().default(1).describe("Filing page (default 1). Later pages require a filter."),
     }),
     execute: async ({ filing_year, registrant_name, lobbyist_name, page_size, page }) => {
       const data = await searchContributions({ filing_year, registrant_name, lobbyist_name, page_size, page });

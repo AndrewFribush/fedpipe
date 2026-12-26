@@ -29,17 +29,31 @@ describe("fac live tools with a cold cache", () => {
   }, 900_000);
 
   it("fac_get_audit returns a report with awards, findings and its auditor", async () => {
-    const result = await run("fac_get_audit", { reportId, limit: 1 });
-    expect(result.dataType).toBe("record");
-    expect(result.record).toMatchObject({
-      audit: { reportId },
-      auditor: { firmName: expect.any(String) },
-      sections: {
-        federal_awards: { rows: [expect.objectContaining({ award_reference: expect.any(String) })] },
-        findings: { rows: [expect.objectContaining({ reference_number: expect.any(String) })] },
-      },
+    const sourceUrl = `https://app.fac.gov/dissemination/summary-report/xlsx/${reportId}`;
+    const nativeFetch = globalThis.fetch;
+    let workbookBytes = 0;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      expect(String(input)).toBe(sourceUrl);
+      const response = await nativeFetch(input, init);
+      workbookBytes = Number(response.headers.get("content-length"));
+      return response;
     });
-  }, 1_800_000);
+    try {
+      const result = await run("fac_get_audit", { reportId, limit: 1 });
+      expect(result.dataType).toBe("record");
+      expect(result.record.audit.reportId).toBe(reportId);
+      expect(typeof result.record.auditor.firmName).toBe("string");
+      expect(typeof result.record.sections.federal_awards.rows[0].award_reference).toBe("string");
+      expect(typeof result.record.sections.findings.rows[0].reference_number).toBe("string");
+      expect(result.record.sourceUrl).toBe(sourceUrl);
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(workbookBytes).toBeGreaterThan(0);
+      expect(workbookBytes).toBeLessThan(1024 * 1024);
+      console.log(`FAC workbook transfer: ${workbookBytes.toLocaleString("en-US")} bytes`);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
 
   it("fac_audit_pdf_link returns the official link without requesting the PDF", async () => {
     const result = await run("fac_audit_pdf_link", { reportId });

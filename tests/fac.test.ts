@@ -25,6 +25,19 @@ function fixture(name: string) {
   return readFileSync(new URL(`./fixtures/fac/${name}.csv`, import.meta.url), "utf8");
 }
 
+function mockWorkbook(status = 200) {
+  const sourceUrl = `https://app.fac.gov/dissemination/summary-report/xlsx/${reportId}`;
+  const workbook = readFileSync(new URL("./fixtures/fac/report-redacted.xlsx", import.meta.url));
+  const fetch = vi.fn(async (input: string) => {
+    expect(input).toBe(sourceUrl);
+    return new Response(status === 200 ? new Uint8Array(workbook) : null, {
+      status, headers: { "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
+    });
+  });
+  vi.stubGlobal("fetch", fetch);
+  return { fetch, sourceUrl };
+}
+
 function mockFiles(files: Record<string, string>) {
   const requested: string[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: string) => {
@@ -63,6 +76,21 @@ describe("FAC streaming CSV", () => {
 });
 
 describe("FAC query pipeline", () => {
+  it("looks up a cold audit using only its public workbook", async () => {
+    const { fetch, sourceUrl } = mockWorkbook();
+    const result = await getAudit(reportId, { limit: 1 });
+    expect(result).toMatchObject({
+      audit: { reportId, auditYear: 2016, fiscalYearStart: "2015-07-01", fiscalYearEnd: "2016-06-30", publicReport: true },
+      auditor: { firmName: "REDACTED" },
+      sections: {
+        federal_awards: { total: 2, truncated: true, rows: [expect.objectContaining({ award_reference: expect.any(String) })] },
+        findings: { total: 1, truncated: false, rows: [expect.objectContaining({ reference_number: expect.any(String) })] },
+      },
+      sourceUrl,
+    });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
   it("shares one cold search and applies literal name, state, kind and audit year filters", async () => {
     const requested = mockFiles({
       general: `${header}\n${reportId},"OFFICE %_""A""\nNORTH",000000001,WA,single-audit,non-profit,2016,REDACTED\n2024-01-GSAFAC-00000001,OFFICE ZZA SOUTH,000000002,WA,program-specific,local,2024,REDACTED\n`,
@@ -87,41 +115,44 @@ describe("FAC query pipeline", () => {
     expect(requested).toEqual(["general", "additional_eins"]);
   });
 
-  it("loads one public report with awards, findings and its primary auditor", async () => {
-    const requested = mockFiles({
-      general: fixture("general"),
-      federal_awards: fixture("federal_awards"),
-      findings: fixture("findings"),
-    });
-    const audit = await getAudit(reportId, { limit: 1 });
-    expect(audit?.audit.reportId).toBe(reportId);
-    expect(audit?.auditor).toMatchObject({ firmName: "REDACTED" });
+  it("paginates each workbook sheet independently and keeps the official PDF link", async () => {
+    const { fetch } = mockWorkbook();
+    const audit = await getAudit(reportId, { offset: 1, limit: 1 });
     expect(audit?.sections.federal_awards).toMatchObject({
       rows: [expect.objectContaining({ award_reference: expect.any(String) })],
       total: 2,
-      truncated: true,
+      offset: 1,
+      truncated: false,
     });
-    expect(audit?.sections.findings?.rows[0]).toHaveProperty("reference_number");
-    expect(requested.sort()).toEqual(["federal_awards", "findings", "general"]);
+    expect(audit?.sections.findings).toMatchObject({ rows: [], total: 1, offset: 1, truncated: false });
     expect(getAuditPdfLink(reportId)).toBe(`https://app.fac.gov/dissemination/report/pdf/${reportId}`);
-    expect(requested).toHaveLength(3);
+    expect(fetch).toHaveBeenCalledOnce();
   });
 
   it("loads optional tables by selection", async () => {
-    const requested = mockFiles({
-      general: fixture("general"),
-      notes_to_sefa: `report_id,content\n${reportId},"line one\nline two"\n`,
-    });
+    const { fetch } = mockWorkbook();
     const result = await getAudit(reportId, { sections: ["notes_to_sefa"] });
-    expect(result?.sections.notes_to_sefa?.rows).toEqual([{ content: "line one\nline two" }]);
-    expect(requested).toEqual(["general", "notes_to_sefa"]);
+    expect(result?.sections.notes_to_sefa?.rows).toEqual([{ content: "REDACTED" }]);
+    expect(Object.keys(result!.sections)).toEqual(["notes_to_sefa"]);
+    expect(fetch).toHaveBeenCalledOnce();
   });
 
-  it("does not load related data for a missing audit and rejects unsafe paths without fetch", async () => {
-    const requested = mockFiles({ general: fixture("general") });
+  it("reports a missing workbook and rejects unsafe paths without fetching them", async () => {
+    const { fetch } = mockWorkbook(404);
     expect(() => getAuditPdfLink("../general.csv")).toThrow(/report ID/i);
-    await expect(getAudit("missing")).resolves.toBeUndefined();
-    expect(requested).toEqual(["general"]);
+    await expect(getAudit("../general.csv")).rejects.toThrow(/report ID/i);
+    await expect(getAudit(reportId)).resolves.toBeUndefined();
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("rejects service failures and a workbook that identifies a different audit", async () => {
+    mockWorkbook(503);
+    await expect(getAudit(reportId)).rejects.toThrow(/HTTP 503/);
+    const workbook = readFileSync(new URL("./fixtures/fac/report-redacted.xlsx", import.meta.url));
+    vi.stubGlobal("fetch", async () => new Response(new Uint8Array(workbook), {
+      headers: { "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
+    }));
+    await expect(getAudit("2016-06-CENSUS-9999999999")).rejects.toThrow(/different report ID/);
   });
 
   it("retries failed or schema-drifted ingest without publishing partial data", async () => {

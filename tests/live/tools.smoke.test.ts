@@ -174,6 +174,12 @@ describe.each(moduleDirs)("%s", (dir) => {
       if (OFFLINE && err && /OFFLINE_REPLAY_MISS/.test(typeof out === "string" ? out : JSON.stringify(out))) ctx0.skip(); // tool caught the network miss itself
       expect(err, `${tool.name} returned an error payload: ${err}`).toBeNull();
       expect(res, `${tool.name} returned nothing`).toBeTruthy();
+      if (tool.name === "gleif_ownership") {
+        expect(res.record.childrenTotal).toBeGreaterThan(0);
+        expect(res.summary).toMatch(/no direct parent LEI reported/);
+        expect(res.summary).toMatch(/no ultimate parent LEI reported/);
+        await expect(tool.execute!({ lei: "549300G4GEDCU2LBWA48" }, ctx)).rejects.toThrow(/direct-children lookup failed.*HTTP 404/);
+      }
 
       // Silent-empty guard: unless a tool is on the ALLOWED_EMPTY list, its
       // canned args target data that exists — an empty result means the

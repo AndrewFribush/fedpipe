@@ -12,9 +12,20 @@ import { createClient } from "../../shared/client.js";
 const api = createClient({
   baseUrl: "https://api.gleif.org",
   name: "gleif",
+  defaultHeaders: { Accept: "application/vnd.api+json" },
   rateLimit: { perSecond: 1, burst: 5 },
   cacheTtlMs: 24 * 60 * 60 * 1000, // golden copy republishes daily
   timeoutMs: 30_000,
+  isMissingResource(body, path) {
+    const match = /^\/api\/v1\/lei-records\/([^/]+)(\/(?:direct|ultimate)-parent)?$/.exec(path);
+    if (!match) return false;
+    const envelope = body as { data?: unknown; errors?: { status?: string; title?: string; detail?: string }[] } | null;
+    if (envelope?.data !== undefined || !Array.isArray(envelope?.errors) || envelope.errors.length !== 1) return false;
+    const error = envelope.errors[0];
+    if (error?.status !== "404") return false;
+    if (match[2]) return error.title === "Resource not found" && error.detail === "Related resource not found";
+    return error.title === "Not Found" && error.detail === `Resource lei-records with id ${decodeURIComponent(match[1])} does not exist.`;
+  },
 });
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -79,17 +90,12 @@ function mapRecord(raw: Record<string, unknown>): LeiRecord {
   };
 }
 
-/** GLEIF reports "no parent" as HTTP 404 - treat it as absence. */
 async function relatedOrNull(path: string): Promise<LeiRecord | null> {
-  try {
-    const res = await api.get<Record<string, unknown>>(path, {});
-    const data = res.data;
-    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("GLEIF returned an invalid LEI record response.");
-    return mapRecord(data as Record<string, unknown>);
-  } catch (e) {
-    if (e instanceof Error && /^gleif: HTTP 404(?:$| )/.test(e.message)) return null;
-    throw e;
-  }
+  const res = await api.get<Record<string, unknown> | null>(path);
+  if (res === null) return null;
+  const data = res.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("GLEIF returned an invalid LEI record response.");
+  return mapRecord(data as Record<string, unknown>);
 }
 
 // ─── API functions ───────────────────────────────────────────────────
@@ -135,7 +141,7 @@ export async function getLeiRecord(lei: string): Promise<LeiRecord | null> {
 
 /**
  * Corporate structure for an LEI: direct parent, ultimate parent, and
- * direct children. Missing parents (404) mean the entity reports none.
+ * direct children. A null parent means GLEIF has no related parent LEI.
  */
 export async function getOwnership(lei: string): Promise<{
   directParent: LeiRecord | null;
@@ -144,12 +150,9 @@ export async function getOwnership(lei: string): Promise<{
   childrenTotal: number;
 }> {
   const id = encodeURIComponent(lei.trim().toUpperCase());
-  const [directParent, ultimateParent, childrenRes] = await Promise.all([
-    relatedOrNull(`/api/v1/lei-records/${id}/direct-parent`),
-    relatedOrNull(`/api/v1/lei-records/${id}/ultimate-parent`),
-    api.get<Record<string, unknown>>(`/api/v1/lei-records/${id}/direct-children`, { "page[size]": 25 })
-      .catch(cause => { throw new Error(`GLEIF direct-children lookup failed: ${(cause as Error).message}`, { cause }); }),
-  ]);
+  const path = `/api/v1/lei-records/${id}`;
+  const childrenRes = await api.get<Record<string, unknown>>(`${path}/direct-children`, { "page[size]": 25 })
+    .catch(cause => { throw new Error(`GLEIF direct-children lookup failed: ${(cause as Error).message}`, { cause }); });
   const childData = childrenRes.data;
   const childMeta = childrenRes.meta as Record<string, any> | undefined;
   const childrenTotal = childMeta?.pagination?.total;
@@ -158,8 +161,8 @@ export async function getOwnership(lei: string): Promise<{
     throw new Error("GLEIF direct-children returned an incomplete or invalid response.");
   }
   return {
-    directParent,
-    ultimateParent,
+    directParent: await relatedOrNull(`${path}/direct-parent`),
+    ultimateParent: await relatedOrNull(`${path}/ultimate-parent`),
     children: childData.map((d: Record<string, unknown>) => mapRecord(d)),
     childrenTotal,
   };

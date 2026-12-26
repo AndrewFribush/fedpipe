@@ -100,7 +100,8 @@ async function directoryLocation(url: string, version: ArchiveVersion, tail: Buf
     const locatorStart = directoryEnd - 20;
     const locator = end >= 20 ? tail.subarray(end - 20, end)
       : (await part(url, { start: locatorStart, end: directoryEnd - 1 }, version))!.bytes;
-    if (locator.readUInt32LE(0) !== 0x07064b50 || locator.readUInt32LE(4) || locator.readUInt32LE(16) !== 1) {
+    const disks = locator.readUInt32LE(16);
+    if (locator.readUInt32LE(0) !== 0x07064b50 || locator.readUInt32LE(4) || disks > 1) {
       throw new Error("IRS ZIP64 locator is invalid or spans multiple disks");
     }
     directoryEnd = uint64(locator, 8);
@@ -110,9 +111,18 @@ async function directoryLocation(url: string, version: ArchiveVersion, tail: Buf
       || record.readUInt32LE(16) || record.readUInt32LE(20) || uint64(record, 24) !== uint64(record, 32)) {
       throw new Error("IRS ZIP64 directory record is invalid or spans multiple disks");
     }
-    count = uint64(record, 32);
-    size = uint64(record, 40);
-    directoryOffset = uint64(record, 48);
+    const zip64Count = uint64(record, 32);
+    const zip64Size = uint64(record, 40);
+    const zip64Offset = uint64(record, 48);
+    // IRS archives can write zero here despite having one disk. Require both end
+    // records to agree on the directory, with ZIP64 needed for the entry count.
+    if (disks === 0 && (count !== 0xffff || zip64Count < count || size === 0xffffffff ||
+        directoryOffset === 0xffffffff || size !== zip64Size || directoryOffset !== zip64Offset)) {
+      throw new Error("IRS ZIP64 zero disk count lacks a matching single-disk directory");
+    }
+    count = zip64Count;
+    size = zip64Size;
+    directoryOffset = zip64Offset;
   }
   return { count, size, directoryOffset, directoryEnd };
 }

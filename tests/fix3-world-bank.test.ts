@@ -98,6 +98,25 @@ it("WB-reference-filter-code accepts the advertised income code", async () => {
   expect(result.data?.rows).toHaveLength(countries.length);
 });
 
+it.each([
+  { tool: "wb_sources", args: {}, endpoint: "source", total: "71", sample: { id: "1", name: "REDACTED", lastupdated: "2021-08-18" } },
+  { tool: "wb_reference", args: { type: "region" }, endpoint: "region", total: "44", sample: { id: "", code: "AFE", name: "REDACTED" } },
+])("$tool accepts the decimal-string pagination from $endpoint", async ({ tool, args, endpoint, total, sample }) => {
+  // Keep the live metadata and first row's identifiers. Fill out the remaining count locally.
+  const rows = Array.from({ length: Number(total) }, (_, i) => i === 0 ? sample : { id: String(i + 1), name: "REDACTED" });
+  const meta = { page: "1", pages: "1", per_page: "2000", total };
+  const fetch = fixture(() => [meta, rows]);
+  const result = await call(tool, args);
+  expect(result.data.items).toHaveLength(Number(total));
+  expect(new URL(fetch.mock.calls[0][0]).pathname).toBe(`/v2/${endpoint}`);
+});
+
+it("WB rejects malformed or incomplete pagination after normalizing strings", async () => {
+  fixture(url => [{ page: "1", pages: url.pathname.endsWith("/source") ? "1e0" : "1", total: "2" }, [{ id: "1" }]]);
+  await expect(sdk.listSources()).rejects.toThrow(/invalid or unavailable/);
+  await expect(sdk.listRegions()).rejects.toThrow(/incomplete/);
+});
+
 it("keeps units on individual rows for an indicator with mixed units", async () => {
   fixture(url => url.pathname === "/v2/country" ? page(countries)
     : page([observation(countries[0], 2024), observation(countries[0], 2023, "g")]));

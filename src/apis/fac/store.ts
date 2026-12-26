@@ -8,10 +8,10 @@ export const sections = [
   "passthrough", "additional_eins", "additional_ueis", "secondary_auditors",
 ] as const;
 export type AuditSection = typeof sections[number];
-type Dataset = "general" | AuditSection;
+export type Dataset = "general" | AuditSection;
 export type CsvRow = Record<string, string>;
 
-const required: Record<Dataset, string[]> = {
+export const required: Record<Dataset, string[]> = {
   general: ["auditee_name", "auditee_ein", "auditee_state", "audit_year", "audit_type", "entity_type", "auditor_firm_name"],
   federal_awards: ["award_reference", "amount_expended", "federal_program_name"],
   findings: ["reference_number", "award_reference"],
@@ -23,10 +23,10 @@ const required: Record<Dataset, string[]> = {
   additional_ueis: ["additional_uei"],
   secondary_auditors: ["auditor_name", "auditor_ein"],
 };
-const excluded = new Set(["report_id", "auditee_uei", "audit_year", "fac_accepted_date",
+export const excluded = new Set(["report_id", "auditee_uei", "audit_year", "fac_accepted_date",
   "contact_name", "contact_email", "contact_phone", "contact_title", "address_street",
   "address_zipcode"]);
-const generalFields = [
+export const generalFields = [
   ...required.general, "auditee_uei", "auditee_city", "fy_start_date", "fy_end_date",
   "fac_accepted_date", "total_amount_expended", "is_public", "data_source",
   "auditor_ein", "auditor_city", "auditor_state", "auditor_country", "gaap_results",

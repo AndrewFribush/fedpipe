@@ -73,8 +73,9 @@ export const tools: Tool<any, any>[] = [
     execute: async (args) => {
       const own = await getOwnership(args.lei);
       const bits: string[] = [];
-      bits.push(own.ultimateParent ? `ultimate parent: ${own.ultimateParent.legalName}` : "no ultimate parent reported");
+      bits.push(own.ultimateParent ? `ultimate parent: ${own.ultimateParent.legalName}` : "no ultimate parent LEI reported");
       if (own.directParent && own.directParent.lei !== own.ultimateParent?.lei) bits.push(`direct parent: ${own.directParent.legalName}`);
+      if (!own.directParent) bits.push("no direct parent LEI reported");
       bits.push(own.childrenTotal ? `${own.childrenTotal} direct child(ren), showing ${own.children.length}` : "no children reported");
       return recordResponse(`LEI ${args.lei}: ${bits.join("; ")}`, {
         directParent: own.directParent ? brief(own.directParent) : null,

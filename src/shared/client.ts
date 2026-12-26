@@ -65,6 +65,8 @@ export interface ClientConfig {
   emptyBodyAsNull?: boolean;
   /** Optional endpoint contract. Checked before caching a successful response. */
   validateResponse?: (data: unknown, path: string) => boolean;
+  /** Return null for an endpoint's verified JSON 404 response for an absent resource. */
+  isMissingResource?: (data: unknown, path: string) => boolean;
   /** Metadata for upstream responses. Raw query strings, headers and request bodies are excluded. */
   onResponse?: (record: { origin: string; method: string; status: number; fetchedAt: string; sha256: string }) => void;
 }
@@ -235,7 +237,7 @@ export function createClient(config: ClientConfig): ApiClient {
     timeoutMs = 30_000,
     maxRetries: configMaxRetries = 2,
     checkError,
-    emptyBodyAsNull = false, validateResponse, onResponse,
+    emptyBodyAsNull = false, validateResponse, isMissingResource, onResponse,
   } = config;
 
   const rl = config.rateLimit ?? { perSecond: 5, burst: 10 };
@@ -335,7 +337,12 @@ export function createClient(config: ClientConfig): ApiClient {
           }
           if (!response.ok || status === 206) {
             let detail = status === 403 ? " (Access Denied)" : "";
-            if (status === 404 && name === "fda") {
+            if (status === 404 && isMissingResource && responseType === "json") {
+              try {
+                const raw = await readBody(response, Math.min(maximum, 8192), signal);
+                if (isMissingResource(JSON.parse(raw.toString("utf8")), target.pathname)) return { data: null };
+              } catch { /* keep the HTTP error */ }
+            } else if (status === 404 && name === "fda") {
               // openFDA uses this exact error envelope to signal a valid empty search.
               try {
                 const raw = await readBody(response, Math.min(maximum, 8192), signal);

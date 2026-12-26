@@ -28,16 +28,37 @@ async function call(tool: string, args: object) {
 }
 
 const lei = "00000000000000000001";
+const noParent = { errors: [{ status: "404", title: "Resource not found", detail: "Related resource not found" }] };
+const missingLei = "549300G4GEDCU2LBWA48";
+const missingRecord = { errors: [{ status: "404", title: "Not Found", detail: `Resource lei-records with id ${missingLei} does not exist.` }] };
 
 it("distinguishes denied child requests from a successful empty relationship list", async () => {
   let denied = true;
   vi.stubGlobal("fetch", async (url: string) => {
-    if (!new URL(url).pathname.endsWith("/direct-children")) return new Response(null, { status: 404 });
+    if (!new URL(url).pathname.endsWith("/direct-children")) return Response.json(noParent, { status: 404 });
     return denied ? new Response(null, { status: 403 }) : Response.json({ data: [], meta: { pagination: { total: 0 } } });
   });
   await expect(call("gleif_ownership", { lei })).rejects.toThrow(/direct.children.*403/i);
   denied = false;
   expect((await call("gleif_ownership", { lei })).record.childrenTotal).toBe(0);
+});
+
+it("recognizes the live absent-parent error without hiding other 404s", async () => {
+  let parentError: unknown = noParent;
+  vi.stubGlobal("fetch", async (input: string) => {
+    const path = new URL(input).pathname;
+    if (path.includes(missingLei)) return Response.json(missingRecord, { status: 404 });
+    if (path.endsWith("/direct-children")) return Response.json({ data: [], meta: { pagination: { total: 0 } } });
+    return Response.json(parentError, { status: 404 });
+  });
+  const result = await call("gleif_ownership", { lei });
+  expect(result.record).not.toHaveProperty("directParent");
+  expect(result.record).not.toHaveProperty("ultimateParent");
+  expect(result.summary).toMatch(/no direct parent LEI reported/);
+  expect(result.summary).toMatch(/no ultimate parent LEI reported/);
+  parentError = { errors: [{ status: "404", title: "Not Found" }] };
+  await expect(sdk.getOwnership("00000000000000000002")).rejects.toThrow(/HTTP 404/);
+  await expect(sdk.getOwnership(missingLei)).rejects.toThrow(/HTTP 404/);
 });
 
 it("preserves the source legal and headquarters street lines and ZIP codes", async () => {

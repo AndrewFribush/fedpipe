@@ -51,6 +51,7 @@ describe("irs-990 live tools", () => {
       });
       expect(result.summary).toMatch(/neither the lender nor the due date/);
       expect(zipBytes).toBeGreaterThan(0);
+      expect(zipBytes).toBeLessThan(32 * 1024 * 1024);
       console.log(`IRS ZIP range transfer: ${zipBytes.toLocaleString("en-US")} bytes across ${calls} requests`);
     } finally {
       fetch.mockRestore();

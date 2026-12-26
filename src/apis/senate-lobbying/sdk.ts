@@ -175,7 +175,7 @@ export async function getFilingDetail(uuid: string): Promise<LdaFiling> {
   return api.get<LdaFiling>(`/filings/${uuid}/`);
 }
 
-/** Search a page of LD-203 contribution disclosure filings. */
+/** Search LD-203 contribution disclosure filings. Pages after the first require a filter. */
 export async function searchContributions(opts: {
   filing_year?: number;
   registrant_name?: string;
@@ -183,12 +183,18 @@ export async function searchContributions(opts: {
   page_size?: number;
   page?: number;
 }): Promise<LdaPaginated<LdaContribution>> {
+  const registrant = opts.registrant_name?.trim();
+  const lobbyist = opts.lobbyist_name?.trim();
+  const filtered = opts.filing_year !== undefined || Boolean(registrant || lobbyist);
+  if (opts.page !== undefined && opts.page !== 1 && !filtered) {
+    throw new Error("Add a filing year, registrant, or lobbyist filter to request another LD-203 page.");
+  }
   const params = qp({
     page_size: opts.page_size ?? 20,
     filing_year: opts.filing_year,
-    registrant_name: opts.registrant_name,
-    lobbyist_name: opts.lobbyist_name,
-    page: opts.page,
+    registrant_name: registrant,
+    lobbyist_name: lobbyist,
+    page: filtered ? opts.page : undefined,
   });
 
   const result = await api.get<LdaPaginated<LdaContribution>>("/contributions/", params);
@@ -198,7 +204,8 @@ export async function searchContributions(opts: {
         (!Array.isArray(filing.contribution_items) && !filing.no_contributions))) {
     throw new Error("Senate LDA returned an incomplete or invalid LD-203 filings response.");
   }
-  return result;
+  // LDA advertises a next link even when it rejects unfiltered pagination.
+  return filtered ? result : { ...result, next: null };
 }
 
 /** Search lobbying registrants (lobbying firms and organizations). */

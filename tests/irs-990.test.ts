@@ -141,6 +141,27 @@ describe("IRS index and sibling lookup", () => {
 });
 
 describe("IRS ZIP ranges and integrity", () => {
+  it("locates the directory from the real 05A ZIP64 footer with a zero locator disk count", async () => {
+    const footer = Buffer.from(
+      "504b06062c000000000000002d002d0000000000000000006a3f0100000000006a3f0100000000000e945d000000000086a2311d00000000" +
+      "504b06070000000094368f1d0000000000000000504b050600000000ffffffff0e945d0086a2311d0000", "hex");
+    const size = 495924982;
+    const url = "https://apps.irs.gov/05A.zip";
+    const directoryRange = "bytes=489792134-495924883";
+    const fetch = vi.fn(async (_input: string, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get("range")!;
+      if (range === directoryRange) return new Response(null, { status: 503 });
+      const [, first, last] = /^bytes=(\d*)-(\d+)$/.exec(range)!;
+      const start = first ? Number(first) : size - Number(last);
+      const end = first ? Number(last) : size - 1;
+      expect(start).toBeGreaterThanOrEqual(size - footer.length);
+      const bytes = footer.subarray(start - size + footer.length, end - size + footer.length + 1);
+      return new Response(new Uint8Array(bytes), { status: 206, headers: { "Content-Range": `bytes ${start}-${end}/${size}` } });
+    });
+    vi.stubGlobal("fetch", fetch);
+    await expect(openZip(url)).rejects.toThrow(`HTTP 206 byte range for ${directoryRange}; received HTTP 503`);
+  });
+
   it.each([0, 8, 9])("extracts method %i with member-only byte ranges", async (method) => {
     const xml = Buffer.from("<Return>sample</Return>");
     const calls = mockSource({ [batchA]: makeZip(`${objectId}_public.xml`, xml, { method }) });
@@ -150,7 +171,7 @@ describe("IRS ZIP ranges and integrity", () => {
     expect(calls).toHaveLength(4);
   });
 
-  it("uses the ZIP64 locator and directory record for large entry counts", async () => {
+  it.each([1, 2])("checks the ZIP64 locator and directory record with %i disk(s)", async (disks) => {
     const xml = Buffer.from("<Return>sample</Return>");
     const classic = makeZip(`${objectId}_public.xml`, xml);
     const tail = Buffer.from(classic.subarray(-22));
@@ -168,10 +189,11 @@ describe("IRS ZIP ranges and integrity", () => {
     const locator = Buffer.alloc(20);
     locator.writeUInt32LE(0x07064b50);
     locator.writeBigUInt64LE(BigInt(classic.length - 22), 8);
-    locator.writeUInt32LE(1, 16);
+    locator.writeUInt32LE(disks, 16);
     mockSource({ [batchA]: Buffer.concat([classic.subarray(0, -22), end, locator, tail]) });
-    const archive = await openZip(`https://apps.irs.gov/${batchA}.zip`);
-    await expect(readMember(archive!, objectId)).resolves.toEqual(xml);
+    const archive = openZip(`https://apps.irs.gov/${batchA}.zip`);
+    if (disks === 2) await expect(archive).rejects.toThrow(/multiple disks/);
+    else await expect(readMember((await archive)!, objectId)).resolves.toEqual(xml);
   });
 
   it.each([{ crc: 3 }, { size: 333 }])("rejects ZIP integrity errors %o", async (changes) => {

@@ -60,3 +60,22 @@ it("describes non-campaign LD-203 categories in discovery", async () => {
   const result = await call(entry.name, { filing_year: 2024 });
   expect(result.data.rows[0]).toContain("Presidential library");
 });
+
+it("omits explicit pagination for an unfiltered first page and requires a filter to continue", async () => {
+  const rejection = { detail: "You must pass at least one query string parameter to filter the results and be able to paginate the results. See https://lda.gov/api/redoc/v1/#section/Implementation-Details/Pagination" };
+  const next = "https://lda.gov/api/v1/contributions/?page=2&page_size=20";
+  const fetch = vi.fn(async (input: string) => {
+    if (new URL(input).searchParams.has("page")) return Response.json(rejection, { status: 400 });
+    return Response.json({ count: 677644, next, results: [filing("001", [{
+      contribution_type: "feca", contribution_type_display: "FECA", amount: "1000.00", date: "2008-04-09",
+    }])] });
+  });
+  vi.stubGlobal("fetch", fetch);
+  const result = await call("lobbying_contributions", {});
+  expect(result.data.rows[0]).toContain("FECA");
+  expect(result.meta).toMatchObject({ page: 1, matchedFilings: 677644 });
+  expect(result.meta.next).toBeUndefined();
+  expect(result.meta.nextPage).toBeUndefined();
+  await expect(sdk.searchContributions({ page: 2 })).rejects.toThrow(/add.*filter/i);
+  expect(fetch).toHaveBeenCalledOnce();
+});

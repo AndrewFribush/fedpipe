@@ -37,7 +37,7 @@ export const tools: Tool<any, any>[] = [
   },
   {
     name: "fac_get_audit",
-    description: `Get one audit and its primary auditor. Returns awards and structured findings by default. Select other CSV sections as needed. First access to awards can import more than 1 GB. ${pdfNote}`,
+    description: `Get one audit and its primary auditor from its public FAC summary workbook. Returns awards and structured findings by default. ${pdfNote}`,
     annotations: { title: "FAC: Get Audit", ...annotations },
     parameters: z.object({
       reportId,

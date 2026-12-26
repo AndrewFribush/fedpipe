@@ -1,6 +1,7 @@
 import { openSqlite } from "../../shared/bulk.js";
 import { clearCache, ensureDataset, isReportId, normalizeEin, sections, sourceUrl } from "./store.js";
 import type { AuditSection, CsvRow } from "./store.js";
+import { readAuditWorkbook } from "./workbook.js";
 
 export { clearCache, sections };
 export type { AuditSection };
@@ -116,42 +117,29 @@ export async function searchAudits(query: AuditSearch) {
   }
 }
 
-async function readSection(section: AuditSection, reportId: string, limit: number, offset: number) {
-  const db = await openSqlite(await ensureDataset(section));
-  try {
-    const { total } = db.prepare("SELECT COUNT(*) AS total FROM records WHERE report_id = ?").get(reportId);
-    const rows = db.prepare("SELECT data FROM records WHERE report_id = ? ORDER BY rowid LIMIT ? OFFSET ?")
-      .all(reportId, limit, offset).map(row => JSON.parse(row.data) as CsvRow);
-    return { total: total as number, rows, offset, truncated: offset + rows.length < total, sourceUrl: sourceUrl(section) };
-  } finally {
-    db.close();
-  }
-}
-
 export async function getAudit(reportId: string, options: AuditOptions = {}) {
   if (!isReportId(reportId)) throw new Error("Invalid FAC report ID");
   reportId = reportId.toUpperCase();
   const { limit, offset } = paging(options.limit ?? 50, options.offset);
   const requested = [...new Set(options.sections ?? ["federal_awards", "findings"])] as AuditSection[];
   for (const section of requested) if (!sections.includes(section)) throw new Error("Unknown FAC audit section");
-  const db = await openSqlite(await ensureDataset("general"));
-  let row: CsvRow;
-  try {
-    const entry = db.prepare("SELECT data FROM records WHERE report_id = ?").get(reportId);
-    if (!entry) return undefined;
-    row = JSON.parse(entry.data);
-  } finally {
-    db.close();
+  const workbook = await readAuditWorkbook(reportId, ["general", ...requested]);
+  if (!workbook) return undefined;
+  const row = workbook.rows.get("general")![0];
+  const details: Partial<Record<AuditSection, { total: number; rows: CsvRow[]; offset: number; truncated: boolean; sourceUrl: string }>> = {};
+  for (const section of requested) {
+    const records = workbook.rows.get(section)!;
+    const rows = records.slice(offset, offset + limit);
+    details[section] = {
+      total: records.length, rows, offset, truncated: offset + rows.length < records.length, sourceUrl: workbook.sourceUrl,
+    };
   }
-  // Load only the selected sections, one at a time to bound bandwidth and SQLite import work.
-  const details: Partial<Record<AuditSection, Awaited<ReturnType<typeof readSection>>>> = {};
-  for (const section of requested) details[section] = await readSection(section, reportId, limit, offset);
   return {
     audit: auditFrom(row, reportId),
     auditor: { firmName: row.auditor_firm_name, ein: normalizeEin(row.auditor_ein), city: row.auditor_city,
       state: row.auditor_state, country: row.auditor_country },
     sections: details,
-    sourceUrl: sourceUrl("general"),
+    sourceUrl: workbook.sourceUrl,
   };
 }
 

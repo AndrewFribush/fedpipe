@@ -61,13 +61,18 @@ export interface WBPage<T> {
   data: T[];
 }
 
+function pageNumber(value: unknown): number {
+  if (typeof value === "number") return value;
+  return typeof value === "string" && /^(0|[1-9]\d*)$/.test(value) ? Number(value) : NaN;
+}
+
 async function wbPage<T>(path: string, params: Record<string, string | number | undefined>, page = 1): Promise<WBPage<T>> {
   const res = await api.get<unknown>(path, { ...params, format: "json", page });
   const [meta, rows] = Array.isArray(res) ? res : [];
-  const total = meta?.total;
-  const pages = meta?.pages;
+  const total = pageNumber(meta?.total);
+  const pages = pageNumber(meta?.pages);
   const empty = total === 0 && (rows === null || (Array.isArray(rows) && rows.length === 0));
-  if (Number(meta?.page) !== page || !Number.isSafeInteger(total) || total < 0 ||
+  if (pageNumber(meta?.page) !== page || !Number.isSafeInteger(total) || total < 0 ||
       !Number.isSafeInteger(pages) || pages < 0 ||
       (!empty && (!Array.isArray(rows) || !rows.length || total < rows.length || page > pages))) {
     throw new Error(`World Bank ${path} returned an invalid or unavailable response for page ${page}.`);
